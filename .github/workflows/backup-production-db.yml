@@ -113,32 +113,69 @@ jobs:
           print(f"Target R2 bucket: {os.environ['R2_BUCKET_NAME']} (prefix: db-backups/)")
           EOF
 
-      - name: Create logical backup of application schema (public)
+      - name: Verify psql connectivity and create logical backup of application schema (public)
         run: |
           set -euo pipefail
           mkdir -p tmp/db_backups
           TS=$(date -u +%Y%m%dT%H%M%SZ)
-          echo "BACKUP_TS=$TS" >> "$GITHUB_ENV"
           RAW_FILE="tmp/db_backups/prod_supabase_${TS}.dump"
+          echo "BACKUP_TS=$TS" >> "$GITHUB_ENV"
           echo "RAW_FILE=$RAW_FILE" >> "$GITHUB_ENV"
 
-          # Convert SQLAlchemy driver prefix if present (e.g. postgresql+pg8000:// -> postgresql://)
-          PG_URI=$(python -c 'import os; u = os.environ["DATABASE_URL"]; print(u.replace("postgresql+pg8000://", "postgresql://").replace("postgresql+psycopg2://", "postgresql://"))')
+          python - "$RAW_FILE" <<'EOF'
+          import os, subprocess, sys
+          from sqlalchemy.engine.url import make_url
 
-          pg_dump "$PG_URI" \
-            --format=custom \
-            --no-owner \
-            --no-acl \
-            --schema=public \
-            --file="$RAW_FILE"
+          raw_file = sys.argv[1]
+          u = make_url(os.environ["DATABASE_URL"].strip())
+          if not u.host or not u.database or not u.username:
+              print("::error::Parsed DATABASE_URL is missing host, database, or username.")
+              sys.exit(1)
 
-          RAW_BYTES=$(stat -c%s "$RAW_FILE")
-          if [ "$RAW_BYTES" -le 0 ]; then
-            echo "::error::Backup file is empty."
-            exit 1
-          fi
-          echo "RAW_BYTES=$RAW_BYTES" >> "$GITHUB_ENV"
-          echo "Created logical backup: ${RAW_FILE} (${RAW_BYTES} bytes)"
+          password = u.password or ""
+          if password:
+              print(f"::add-mask::{password}")
+
+          sslmode = str(u.query.get("sslmode") or "require")
+          pg_env = os.environ.copy()
+          pg_env["PGHOST"] = u.host
+          pg_env["PGPORT"] = str(u.port or 5432)
+          pg_env["PGUSER"] = u.username
+          pg_env["PGPASSWORD"] = password
+          pg_env["PGDATABASE"] = u.database
+          pg_env["PGSSLMODE"] = sslmode
+          pg_env.pop("DATABASE_URL", None)
+
+          print(f"Prepared libpq connection: host={u.host}, port={pg_env['PGPORT']}, db={u.database}, sslmode={sslmode}")
+
+          subprocess.run(
+              ["psql", "-X", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1;"],
+              env=pg_env,
+              check=True,
+              stdout=subprocess.DEVNULL,
+          )
+          print("Verified psql connectivity with libpq environment variables.")
+
+          subprocess.run(
+              [
+                  "pg_dump",
+                  "--format=custom",
+                  "--no-owner",
+                  "--no-acl",
+                  "--schema=public",
+                  f"--file={raw_file}",
+              ],
+              env=pg_env,
+              check=True,
+          )
+          size = os.path.getsize(raw_file)
+          if size <= 0:
+              raise RuntimeError("Backup file is empty.")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"RAW_BYTES={size}\n")
+          print(f"Created logical backup: {raw_file} ({size} bytes)")
+          EOF
 
       - name: Verify backup TOC and test-restore into isolated PostgreSQL container
         run: |
