@@ -90,8 +90,13 @@ jobs:
           EOF
 
 
-      - name: Discover and link tl;dv meetings to sessions
-        run: python scripts/discover_tldv_meetings.py --execute --yes
+      - name: Discover and link tl;dv meetings to sessions (regular + doubt-clearing)
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python scripts/discover_tldv_meetings.py
+          else
+            python scripts/discover_tldv_meetings.py --execute --yes
+          fi
 
       - name: Discover pending recording candidates (dry-run info)
         run: |
@@ -105,7 +110,8 @@ jobs:
               candidates = get_pending_recording_candidates(db, limit=50)
           print(f"Pending recording candidates found: {len(candidates)}")
           for s in candidates:
-              print(f"  - session {s.session_number}: {s.id} (ended {s.end_at})")
+              cat = getattr(getattr(s, "session_category", None), "value", getattr(s, "session_category", "regular"))
+              print(f"  - [{cat}] session {s.session_number}: {s.id} (ended {s.end_at})")
           EOF
 
       - name: Process pending recordings

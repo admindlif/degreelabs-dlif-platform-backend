@@ -33,13 +33,17 @@ backend_dir = Path(__file__).resolve().parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import joinedload
 from app.db.session import SessionLocal
 from app.models.cohort import Cohort
+from app.models.phase import Phase
 from app.models.session import (
     RecordingProcessingStatus,
     Session as DBSession,
+    SessionCategory,
     SessionStatus,
+    SessionType,
 )
 from app.services.tldv import TLDVMeetingData, get_tldv_client
 
@@ -55,6 +59,46 @@ _MATCH_WINDOW_HOURS = 2
 _MIN_DURATION_SECONDS = 1800
 # DLIF keyword that must appear in the tl;dv meeting name
 _REQUIRED_KEYWORD = "dlif"
+
+# Starting synthetic session_number / sequence for doubt-clearing rows so they
+# never collide with canonical DISCOVER sessions (0..12).
+_DOUBT_CLEARING_SEQUENCE_BASE = 1000
+
+# Explicit legacy mapping for verified historical Batch 1 doubt-clearing/additional
+# meetings recorded before the "Batch XX" naming convention was adopted.
+_LEGACY_DOUBT_CLEARING_BATCH_OVERRIDES: dict[str, int] = {
+    "6adb6138ce7b1800134b914d": 1,  # DLIF-Discover Session-09(Revision)|Strategy Review (Oct 23, 2026)
+    "6adf55b9d523fd0013987cd4": 1,  # DLIF-Discover Session 10(Review)|Proposal Architecture (Oct 26, 2026)
+    "6ae49bb7f065bd0013edc91e": 1,  # DLIF-Discover Session 09(Additional Session-02)|Strategy Review (Oct 30, 2026)
+}
+
+# Patterns that explicitly identify an additional / doubt-clearing / revision recording.
+# Canonical session titles like "Strategy Review", "Strategic Choice Review",
+# "Final DISCOVER Review", and "Pack Review" are intentionally NOT matched here.
+_DOUBT_CLEARING_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\badditional\s+session(?:[ -]*\d+)?\b", re.I),
+    re.compile(r"\bdoubt[\s-]*clearing\b", re.I),
+    re.compile(r"\bdoubt\s+session\b", re.I),
+    re.compile(r"\brevision\b", re.I),
+    re.compile(r"\(\s*review\s*\)", re.I),
+    re.compile(r"\breview\s+session\b", re.I),
+    re.compile(r"\bextra\s+session\b", re.I),
+    re.compile(r"\bremedial\b", re.I),
+    re.compile(r"\bq\s*&\s*a\s+session\b", re.I),
+)
+
+_EXCLUDED_MEETING_MARKERS: tuple[str, ...] = (
+    "personal interview",
+    "internal team",
+    "internal meeting",
+    "career consultation",
+    "career consolation",
+    "interview preparation",
+    "google workspace migration",
+    "weekly output review",
+    "industry partner",
+    "online orientation",
+)
 
 
 def parse_happened_at(raw: str | None) -> datetime | None:
@@ -108,13 +152,71 @@ def _extract_batch_number(text: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _is_excluded_meeting(name: str | None) -> bool:
+    """Return True if the meeting title is clearly not a fellow-facing DLIF session."""
+    lower = (name or "").strip().lower()
+    if not lower:
+        return True
+    return any(marker in lower for marker in _EXCLUDED_MEETING_MARKERS)
+
+
+def classify_tldv_meeting(meeting: TLDVMeetingData) -> str:
+    """
+    Classify a tl;dv meeting into 'doubt_clearing', 'regular', or 'unrelated'.
+
+    Classification rules:
+    - Verified legacy additional/doubt-clearing IDs -> 'doubt_clearing'
+    - Excluded/non-DLIF or short recordings -> 'unrelated'
+    - DLIF meetings matching explicit additional/revision/doubt-clearing/(Review)
+      patterns -> 'doubt_clearing'
+    - Other valid DLIF meetings -> 'regular'
+    """
+    if meeting.meeting_id in _LEGACY_DOUBT_CLEARING_BATCH_OVERRIDES:
+        return "doubt_clearing"
+
+    name = meeting.name or ""
+    name_lower = name.lower()
+
+    if _is_excluded_meeting(name) or _REQUIRED_KEYWORD not in name_lower:
+        return "unrelated"
+
+    if (meeting.duration_seconds or 0) < _MIN_DURATION_SECONDS:
+        return "unrelated"
+
+    for pattern in _DOUBT_CLEARING_PATTERNS:
+        if pattern.search(name):
+            return "doubt_clearing"
+
+    return "regular"
+
+
+def _extract_related_session_number(name: str | None) -> int | None:
+    """
+    Extract the primary curriculum session number referenced by an additional
+    or doubt-clearing meeting title (e.g. 'Session 09(Additional Session-02)' -> 9).
+    """
+    if not name:
+        return None
+    # Strip parenthetical modifier like (Additional Session-02) before scanning
+    without_parens = re.sub(r"\([^)]*\)", " ", name)
+    m = re.search(r"\bsession[ -]*0*(\d+)\b", without_parens, re.I)
+    if m:
+        return int(m.group(1))
+    if re.search(r"\binduction\b", without_parens, re.I):
+        return 0
+    return None
+
+
 def _is_candidate(
     meeting: TLDVMeetingData,
     session: DBSession,
     already_used_meeting_ids: set[str],
 ) -> bool:
-    """Return True if this meeting is a viable auto-match for this session."""
+    """Return True if this meeting is a viable auto-match for this regular session."""
     if meeting.meeting_id in already_used_meeting_ids:
+        return False
+
+    if classify_tldv_meeting(meeting) == "doubt_clearing":
         return False
 
     name_lower = (meeting.name or "").lower()
@@ -250,8 +352,285 @@ def _disambiguate_candidates(
     return candidates
 
 
+def _build_cohort_date_windows(
+    cohorts: list[Cohort],
+    regular_sessions: list[DBSession],
+) -> dict[object, tuple[datetime, datetime]]:
+    """
+    Build active UTC datetime windows per cohort from cohort start/end dates
+    and existing regular session timestamps.
+    """
+    windows: dict[object, tuple[datetime, datetime]] = {}
+    sessions_by_cohort: dict[object, list[DBSession]] = {}
+    for s in regular_sessions:
+        sessions_by_cohort.setdefault(s.cohort_id, []).append(s)
 
-def run_discovery(execute: bool = False) -> int:
+    for cohort in cohorts:
+        starts: list[datetime] = []
+        ends: list[datetime] = []
+
+        if cohort.start_date:
+            starts.append(
+                datetime(
+                    cohort.start_date.year,
+                    cohort.start_date.month,
+                    cohort.start_date.day,
+                    0, 0, 0, tzinfo=timezone.utc,
+                )
+            )
+        if cohort.end_date:
+            ends.append(
+                datetime(
+                    cohort.end_date.year,
+                    cohort.end_date.month,
+                    cohort.end_date.day,
+                    23, 59, 59, tzinfo=timezone.utc,
+                )
+            )
+
+        for s in sessions_by_cohort.get(cohort.id, []):
+            if s.start_at:
+                dt = s.start_at if s.start_at.tzinfo else s.start_at.replace(tzinfo=timezone.utc)
+                starts.append(dt - timedelta(days=2))
+                ends.append(dt + timedelta(days=7))
+            if s.end_at:
+                dt = s.end_at if s.end_at.tzinfo else s.end_at.replace(tzinfo=timezone.utc)
+                ends.append(dt + timedelta(days=7))
+
+        if starts and ends:
+            windows[cohort.id] = (min(starts), max(ends))
+
+    return windows
+
+
+def _resolve_doubt_clearing_cohort(
+    meeting: TLDVMeetingData,
+    cohorts: list[Cohort],
+    cohort_windows: dict[object, tuple[datetime, datetime]],
+) -> tuple[Cohort | None, str | None]:
+    """
+    Resolve which Cohort/Batch a doubt-clearing tl;dv meeting belongs to.
+
+    Priority:
+    1. Curated legacy override map (for historical Batch 1 meetings lacking a Batch label)
+    2. Explicit batch number in the meeting title (e.g. 'Batch 02' -> Batch 02 cohort)
+    3. Unambiguous active cohort date-window match when no batch number is in the title
+    """
+    override_batch = _LEGACY_DOUBT_CLEARING_BATCH_OVERRIDES.get(meeting.meeting_id)
+    explicit_batch = _extract_batch_number(meeting.name)
+    target_batch = override_batch if override_batch is not None else explicit_batch
+
+    if target_batch is not None:
+        matched = [
+            c for c in cohorts
+            if _extract_batch_number(c.name) == target_batch
+        ]
+        if not matched:
+            matched = [
+                c for c in cohorts
+                if c.code and c.code.strip().isdigit() and int(c.code.strip()) == target_batch
+            ]
+        if len(matched) == 1:
+            return matched[0], None
+        if len(matched) > 1:
+            return None, f"Multiple cohorts match Batch {target_batch}"
+        return None, f"No cohort found matching Batch {target_batch}"
+
+    happened_at = parse_happened_at(meeting.happened_at)
+    if not happened_at:
+        return None, "No batch label in title and missing happenedAt timestamp"
+
+    window_matches = [
+        c for c in cohorts
+        if c.id in cohort_windows
+        and cohort_windows[c.id][0] <= happened_at <= cohort_windows[c.id][1]
+    ]
+    if len(window_matches) == 1:
+        return window_matches[0], None
+    if len(window_matches) > 1:
+        names = ", ".join(c.name for c in window_matches)
+        return None, f"Ambiguous date window across cohorts ({names})"
+
+    return None, "No batch label in title and outside known cohort date windows"
+
+
+def _clean_doubt_clearing_title(raw_name: str) -> str:
+    """Normalize whitespace in a tl;dv meeting title for display."""
+    return " ".join(raw_name.replace("\xa0", " ").split()).strip()[:200]
+
+
+def _sync_doubt_clearing_meetings(
+    all_meetings: list[TLDVMeetingData],
+    execute: bool,
+) -> tuple[int, int, int]:
+    """
+    Discover, classify, and idempotently synchronize doubt-clearing / additional
+    recorded sessions for all cohorts.
+
+    Returns (created_count, updated_count, manual_review_count).
+    """
+    doubt_meetings = [
+        m for m in all_meetings
+        if classify_tldv_meeting(m) == "doubt_clearing"
+    ]
+
+    # Also log non-excluded DLIF meetings that look like special reviews/milestones
+    # (e.g. Gate Review / Milestone) if not matched as regular or doubt_clearing.
+    print("=" * 70)
+    print(f"DOUBT-CLEARING / ADDITIONAL MEETINGS FOUND ({len(doubt_meetings)})")
+    print("=" * 70)
+
+    if not doubt_meetings:
+        print("  No doubt-clearing / additional tl;dv meetings found.")
+        print()
+        return 0, 0, 0
+
+    created = 0
+    updated = 0
+    manual_review: list[tuple[TLDVMeetingData, str]] = []
+
+    with SessionLocal() as db:
+        cohorts = db.scalars(select(Cohort).order_by(Cohort.created_at.asc())).all()
+        all_db_sessions = db.scalars(select(DBSession)).all()
+        regular_sessions = [
+            s for s in all_db_sessions
+            if getattr(s, "session_category", SessionCategory.REGULAR) == SessionCategory.REGULAR
+        ]
+        by_meeting_id: dict[str, DBSession] = {
+            s.tldv_meeting_id: s
+            for s in all_db_sessions
+            if s.tldv_meeting_id
+        }
+        cohort_windows = _build_cohort_date_windows(list(cohorts), regular_sessions)
+
+        # Track max session_number & sequence per cohort for collision-free allocation
+        max_num_by_cohort: dict[object, int] = {}
+        max_seq_by_cohort: dict[object, int] = {}
+        for s in all_db_sessions:
+            max_num_by_cohort[s.cohort_id] = max(max_num_by_cohort.get(s.cohort_id, 0), s.session_number)
+            max_seq_by_cohort[s.cohort_id] = max(max_seq_by_cohort.get(s.cohort_id, 0), s.sequence)
+
+        for meeting in doubt_meetings:
+            existing = by_meeting_id.get(meeting.meeting_id)
+            happened_at = parse_happened_at(meeting.happened_at)
+            duration_sec = meeting.duration_seconds or 3600
+            related_num = _extract_related_session_number(meeting.name)
+            clean_title = _clean_doubt_clearing_title(meeting.name)
+
+            if existing is not None:
+                changed = False
+                if existing.session_category != SessionCategory.DOUBT_CLEARING:
+                    logger.warning(
+                        "[MANUAL REVIEW] Meeting %s ('%s') is already linked to regular session %s; skipping reclassification.",
+                        meeting.meeting_id,
+                        clean_title,
+                        existing.id,
+                    )
+                    manual_review.append((meeting, f"Already linked to regular session {existing.id}"))
+                    continue
+
+                if existing.recording_duration_seconds is None and meeting.duration_seconds:
+                    existing.recording_duration_seconds = meeting.duration_seconds
+                    changed = True
+                if existing.start_at is None and happened_at:
+                    existing.start_at = happened_at
+                    changed = True
+                if existing.end_at is None and happened_at:
+                    existing.end_at = happened_at + timedelta(seconds=duration_sec)
+                    changed = True
+                if existing.related_session_number is None and related_num is not None:
+                    existing.related_session_number = related_num
+                    changed = True
+                if not existing.is_unlocked:
+                    existing.is_unlocked = True
+                    changed = True
+
+                if changed:
+                    print(
+                        f"  [UPDATE] '{clean_title}' (id={meeting.meeting_id}, cohort_id={existing.cohort_id})"
+                    )
+                    if execute:
+                        db.commit()
+                        updated += 1
+                else:
+                    print(
+                        f"  [SYNCED] '{clean_title}' (id={meeting.meeting_id}) — already up to date"
+                    )
+                continue
+
+            cohort, reason = _resolve_doubt_clearing_cohort(meeting, list(cohorts), cohort_windows)
+            if cohort is None:
+                manual_review.append((meeting, reason or "Unable to resolve cohort"))
+                continue
+
+            phase = db.scalars(
+                select(Phase).where(
+                    Phase.program_id == cohort.program_id,
+                    Phase.code == "DISCOVER",
+                    Phase.is_active.is_(True),
+                )
+            ).first()
+            if phase is None:
+                manual_review.append((meeting, f"No active DISCOVER phase for cohort '{cohort.name}'"))
+                continue
+
+            next_num = max(_DOUBT_CLEARING_SEQUENCE_BASE, max_num_by_cohort.get(cohort.id, 0) + 1)
+            next_seq = max(_DOUBT_CLEARING_SEQUENCE_BASE, max_seq_by_cohort.get(cohort.id, 0) + 1)
+            max_num_by_cohort[cohort.id] = next_num
+            max_seq_by_cohort[cohort.id] = next_seq
+
+            print(
+                f"  [NEW] Cohort='{cohort.name}' | Title='{clean_title}'\n"
+                f"        meeting_id={meeting.meeting_id} | related_session={related_num} | at={meeting.happened_at}"
+            )
+
+            if execute:
+                now_utc = datetime.now(timezone.utc)
+                new_session = DBSession(
+                    cohort_id=cohort.id,
+                    phase_id=phase.id,
+                    week_id=None,
+                    session_number=next_num,
+                    session_type=SessionType.OUTPUT_REVIEW if "review" in clean_title.lower() else SessionType.LEARN_WORK,
+                    session_category=SessionCategory.DOUBT_CLEARING,
+                    related_session_number=related_num,
+                    title=clean_title,
+                    description=None,
+                    start_at=happened_at,
+                    end_at=(happened_at + timedelta(seconds=duration_sec)) if happened_at else None,
+                    unlock_at=now_utc,
+                    is_unlocked=True,
+                    submission_enabled=False,
+                    tldv_meeting_id=meeting.meeting_id,
+                    recording_duration_seconds=meeting.duration_seconds,
+                    recording_processing_status=RecordingProcessingStatus.PENDING,
+                    status=SessionStatus.COMPLETED,
+                    sequence=next_seq,
+                )
+                db.add(new_session)
+                db.commit()
+                by_meeting_id[meeting.meeting_id] = new_session
+                created += 1
+
+    if manual_review:
+        print()
+        print("=" * 70)
+        print(f"MANUAL REVIEW — DOUBT CLEARING ({len(manual_review)})")
+        print("=" * 70)
+        for meeting, reason in manual_review:
+            print(
+                f"  [MANUAL REVIEW] '{meeting.name}' (id={meeting.meeting_id}, at={meeting.happened_at}) -> {reason}"
+            )
+
+    print()
+    return created, updated, len(manual_review)
+
+
+
+def run_discovery(
+    execute: bool = False,
+    doubt_clearing_only: bool = False,
+) -> int:
     """
     Main discovery logic. Returns exit code (0 = success, 1 = error).
     """
@@ -263,6 +642,17 @@ def run_discovery(execute: bool = False) -> int:
     print("Fetching all tl;dv meetings from account...")
     all_meetings = client.list_meetings()
     print(f"  Found {len(all_meetings)} meeting(s) in tl;dv account.")
+
+    if doubt_clearing_only:
+        dc_created, dc_updated, dc_manual = _sync_doubt_clearing_meetings(
+            all_meetings=all_meetings,
+            execute=execute,
+        )
+        print(
+            f"Doubt-clearing sync summary: created={dc_created}, "
+            f"updated={dc_updated}, manual_review={dc_manual}"
+        )
+        return 0
 
     # Build a set of already-used meeting IDs (referenced by any session)
     with SessionLocal() as db:
@@ -281,6 +671,7 @@ def run_discovery(execute: bool = False) -> int:
             s for s in all_sessions
             if not s.tldv_meeting_id
             and s.status != SessionStatus.CANCELLED
+            and getattr(s, "session_category", SessionCategory.REGULAR) == SessionCategory.REGULAR
         ]
 
     print(f"  Sessions already matched to tl;dv: {len(already_used)}")
@@ -345,66 +736,73 @@ def run_discovery(execute: bool = False) -> int:
 
     print()
 
-    # ── Execute ──────────────────────────────────────────────────────────────
+    # ── Execute Regular Matches ──────────────────────────────────────────────
 
     if not auto_matches:
-        print("No safe auto-matches to apply.")
-        return 0
-
-    if not execute:
+        print("No safe regular auto-matches to apply.")
+    elif not execute:
         print(
-            f"DRY RUN: {len(auto_matches)} auto-match(es) found. "
+            f"DRY RUN: {len(auto_matches)} regular auto-match(es) found. "
             "Run with --execute to write them to the database."
         )
-        return 0
+    else:
+        print(f"Writing {len(auto_matches)} regular match(es) to the database...")
+        written = 0
 
-    print(f"Writing {len(auto_matches)} match(es) to the database...")
-    written = 0
+        with SessionLocal() as db:
+            for session, meeting in auto_matches:
+                db_session = db.get(DBSession, session.id)
+                if db_session is None:
+                    logger.warning("Session %s not found in DB, skipping.", session.id)
+                    continue
 
-    with SessionLocal() as db:
-        for session, meeting in auto_matches:
-            db_session = db.get(DBSession, session.id)
-            if db_session is None:
-                logger.warning("Session %s not found in DB, skipping.", session.id)
-                continue
+                if db_session.tldv_meeting_id:
+                    print(
+                        f"  SKIP session {db_session.session_number}: "
+                        "tldv_meeting_id was set since discovery started."
+                    )
+                    continue
 
-            if db_session.tldv_meeting_id:
+                db_session.tldv_meeting_id = meeting.meeting_id
+                db_session.is_unlocked = True
+
+                # Populate missing session timestamps from the tl;dv meeting
+                happened_at = parse_happened_at(meeting.happened_at)
+                if db_session.start_at is None and happened_at:
+                    db_session.start_at = happened_at
+                if db_session.end_at is None and happened_at:
+                    duration_sec = meeting.duration_seconds or 3600
+                    db_session.end_at = happened_at + timedelta(seconds=duration_sec)
+
+                # Ensure session is marked completed since a recorded meeting exists
+                if db_session.status != SessionStatus.COMPLETED and db_session.status != SessionStatus.CANCELLED:
+                    db_session.status = SessionStatus.COMPLETED
+
+                # Reset to PENDING so the batch processor picks it up
+                if db_session.recording_processing_status not in (
+                    RecordingProcessingStatus.READY,
+                    RecordingProcessingStatus.PROCESSING,
+                ):
+                    db_session.recording_processing_status = RecordingProcessingStatus.PENDING
+
+                db.commit()
+                written += 1
                 print(
-                    f"  SKIP session {db_session.session_number}: "
-                    "tldv_meeting_id was set since discovery started."
+                    f"  OK session {db_session.session_number}: "
+                    f"tldv_meeting_id set to {meeting.meeting_id}"
                 )
-                continue
 
-            db_session.tldv_meeting_id = meeting.meeting_id
-            db_session.is_unlocked = True
+        print(f"\nRegular sync done. {written}/{len(auto_matches)} session(s) updated.")
 
-            # Populate missing session timestamps from the tl;dv meeting
-            happened_at = parse_happened_at(meeting.happened_at)
-            if db_session.start_at is None and happened_at:
-                db_session.start_at = happened_at
-            if db_session.end_at is None and happened_at:
-                duration_sec = meeting.duration_seconds or 3600
-                db_session.end_at = happened_at + timedelta(seconds=duration_sec)
-
-            # Ensure session is marked completed since a recorded meeting exists
-            if db_session.status != SessionStatus.COMPLETED and db_session.status != SessionStatus.CANCELLED:
-                db_session.status = SessionStatus.COMPLETED
-
-            # Reset to PENDING so the batch processor picks it up
-            if db_session.recording_processing_status not in (
-                RecordingProcessingStatus.READY,
-                RecordingProcessingStatus.PROCESSING,
-            ):
-                db_session.recording_processing_status = RecordingProcessingStatus.PENDING
-
-            db.commit()
-            written += 1
-            print(
-                f"  OK session {db_session.session_number}: "
-                f"tldv_meeting_id set to {meeting.meeting_id}"
-            )
-
-    print(f"\nDone. {written}/{len(auto_matches)} session(s) updated.")
+    # ── Synchronize Doubt-Clearing / Additional Sessions ────────────────────
+    dc_created, dc_updated, dc_manual = _sync_doubt_clearing_meetings(
+        all_meetings=all_meetings,
+        execute=execute,
+    )
+    print(
+        f"Doubt-clearing sync summary: created={dc_created}, "
+        f"updated={dc_updated}, manual_review={dc_manual}"
+    )
     return 0
 
 
@@ -422,6 +820,11 @@ def main() -> int:
         action="store_true",
         help="Skip interactive confirmation (for CI/GitHub Actions)",
     )
+    parser.add_argument(
+        "--doubt-clearing-only",
+        action="store_true",
+        help="Only discover/sync doubt-clearing & additional sessions (leave regular sessions untouched)",
+    )
     args = parser.parse_args()
 
     if args.execute and not args.yes:
@@ -433,7 +836,10 @@ def main() -> int:
             print("Aborted.")
             return 0
 
-    return run_discovery(execute=args.execute)
+    return run_discovery(
+        execute=args.execute,
+        doubt_clearing_only=args.doubt_clearing_only,
+    )
 
 
 if __name__ == "__main__":

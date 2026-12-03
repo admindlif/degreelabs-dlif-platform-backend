@@ -1,10 +1,10 @@
 from datetime import datetime, timezone
 from uuid import UUID
-from sqlalchemy import asc, select
+from sqlalchemy import asc, desc, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.phase import Phase
-from app.models.session import Session as DBSession, SessionStatus
+from app.models.session import Session as DBSession, SessionCategory, SessionStatus
 from app.models.week import Week
 
 
@@ -34,8 +34,53 @@ def get_sessions_for_cohort(
         .where(
             DBSession.cohort_id == cohort_id,
             DBSession.phase_id == phase_id,
+            DBSession.session_category == SessionCategory.REGULAR,
         )
         .order_by(asc(DBSession.sequence))
+    )
+    return list(db.scalars(stmt).all())
+
+
+def get_doubt_clearing_sessions_for_cohort(
+    db: Session,
+    cohort_id: UUID,
+) -> list[DBSession]:
+    """Return unlocked, non-cancelled doubt-clearing sessions for a cohort in reverse chronological order."""
+    stmt = (
+        select(DBSession)
+        .where(
+            DBSession.cohort_id == cohort_id,
+            DBSession.session_category == SessionCategory.DOUBT_CLEARING,
+            DBSession.is_unlocked.is_(True),
+            DBSession.status != SessionStatus.CANCELLED,
+        )
+        .order_by(
+            desc(func.coalesce(DBSession.start_at, DBSession.created_at)),
+            desc(DBSession.created_at),
+        )
+    )
+    return list(db.scalars(stmt).all())
+
+
+def get_doubt_clearing_sessions_for_parent_session(
+    db: Session,
+    cohort_id: UUID,
+    related_session_number: int,
+) -> list[DBSession]:
+    """Return unlocked doubt-clearing sessions mapped to a specific regular session number in reverse chronological order."""
+    stmt = (
+        select(DBSession)
+        .where(
+            DBSession.cohort_id == cohort_id,
+            DBSession.session_category == SessionCategory.DOUBT_CLEARING,
+            DBSession.related_session_number == related_session_number,
+            DBSession.is_unlocked.is_(True),
+            DBSession.status != SessionStatus.CANCELLED,
+        )
+        .order_by(
+            desc(func.coalesce(DBSession.start_at, DBSession.created_at)),
+            desc(DBSession.created_at),
+        )
     )
     return list(db.scalars(stmt).all())
 
@@ -66,6 +111,7 @@ def get_next_session_for_cohort(
         .where(
             DBSession.cohort_id == cohort_id,
             DBSession.phase_id == phase_id,
+            DBSession.session_category == SessionCategory.REGULAR,
             DBSession.status == SessionStatus.LIVE,
         )
         .order_by(asc(DBSession.sequence))
@@ -82,6 +128,7 @@ def get_next_session_for_cohort(
         .where(
             DBSession.cohort_id == cohort_id,
             DBSession.phase_id == phase_id,
+            DBSession.session_category == SessionCategory.REGULAR,
             DBSession.status == SessionStatus.SCHEDULED,
             DBSession.end_at > now,
         )
