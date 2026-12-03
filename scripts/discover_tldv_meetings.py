@@ -511,6 +511,8 @@ def _clean_doubt_clearing_title(raw_name: str) -> str:
 def _sync_doubt_clearing_meetings(
     all_meetings: list[TLDVMeetingData],
     execute: bool,
+    target_meeting_ids: set[str] | None = None,
+    insert_only: bool = False,
 ) -> tuple[int, int, int]:
     """
     Discover, classify, and idempotently synchronize doubt-clearing / additional
@@ -521,6 +523,7 @@ def _sync_doubt_clearing_meetings(
     doubt_meetings = [
         m for m in all_meetings
         if classify_tldv_meeting(m) == "doubt_clearing"
+        and (target_meeting_ids is None or m.meeting_id in target_meeting_ids)
     ]
 
     # Also log non-excluded DLIF meetings that look like special reviews/milestones
@@ -567,6 +570,13 @@ def _sync_doubt_clearing_meetings(
             clean_title = _clean_doubt_clearing_title(meeting.name)
 
             if existing is not None:
+                if insert_only:
+                    print(
+                        f"  [SKIP-EXISTS] '{clean_title}' (id={meeting.meeting_id}, "
+                        f"session_id={existing.id}, category={existing.session_category}) — insert-only mode"
+                    )
+                    continue
+
                 changed = False
                 if existing.session_category != SessionCategory.DOUBT_CLEARING:
                     logger.warning(
@@ -629,8 +639,11 @@ def _sync_doubt_clearing_meetings(
             max_seq_by_cohort[cohort.id] = next_seq
 
             print(
-                f"  [NEW] Cohort='{cohort.name}' | Title='{clean_title}'\n"
-                f"        meeting_id={meeting.meeting_id} | related_session={related_num} | at={meeting.happened_at}"
+                f"  [NEW] Cohort='{cohort.name}' (code='{cohort.code}') | "
+                f"Category='doubt_clearing' | ParentSession={related_num} | "
+                f"Title='{clean_title}'\n"
+                f"        meeting_id={meeting.meeting_id} | duration={meeting.duration_seconds}s | "
+                f"at={meeting.happened_at} | target_r2=recordings/<new_session_id>/recording.mp4"
             )
 
             if execute:
@@ -679,6 +692,8 @@ def _sync_doubt_clearing_meetings(
 def run_discovery(
     execute: bool = False,
     doubt_clearing_only: bool = False,
+    target_meeting_ids: set[str] | None = None,
+    insert_only: bool = False,
 ) -> int:
     """
     Main discovery logic. Returns exit code (0 = success, 1 = error).
@@ -692,16 +707,25 @@ def run_discovery(
     all_meetings = client.list_meetings()
     print(f"  Found {len(all_meetings)} meeting(s) in tl;dv account.")
 
+    if target_meeting_ids is not None:
+        found_ids = {m.meeting_id for m in all_meetings if classify_tldv_meeting(m) == "doubt_clearing"}
+        missing_ids = sorted(target_meeting_ids - found_ids)
+        if missing_ids:
+            print(f"[FAIL] Requested doubt-clearing meeting_id(s) not found or not classified as doubt_clearing: {missing_ids}")
+            return 1
+
     if doubt_clearing_only:
         dc_created, dc_updated, dc_manual = _sync_doubt_clearing_meetings(
             all_meetings=all_meetings,
             execute=execute,
+            target_meeting_ids=target_meeting_ids,
+            insert_only=insert_only,
         )
         print(
             f"Doubt-clearing sync summary: created={dc_created}, "
             f"updated={dc_updated}, manual_review={dc_manual}"
         )
-        return 0
+        return 1 if (target_meeting_ids is not None and dc_manual > 0) else 0
 
     # Build a set of already-used meeting IDs (referenced by any session)
     with SessionLocal() as db:
@@ -874,7 +898,23 @@ def main() -> int:
         action="store_true",
         help="Only discover/sync doubt-clearing & additional sessions (leave regular sessions untouched)",
     )
+    parser.add_argument(
+        "--meeting-ids",
+        default=None,
+        help="Comma-separated tl;dv meeting IDs to scope doubt-clearing sync",
+    )
+    parser.add_argument(
+        "--insert-only",
+        action="store_true",
+        help="Never update existing DB rows when syncing doubt-clearing sessions",
+    )
     args = parser.parse_args()
+
+    target_ids = (
+        {m.strip() for m in args.meeting_ids.split(",") if m.strip()}
+        if args.meeting_ids
+        else None
+    )
 
     if args.execute and not args.yes:
         print("=" * 70)
@@ -888,6 +928,8 @@ def main() -> int:
     return run_discovery(
         execute=args.execute,
         doubt_clearing_only=args.doubt_clearing_only,
+        target_meeting_ids=target_ids,
+        insert_only=args.insert_only,
     )
 
 
