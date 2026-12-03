@@ -7,7 +7,7 @@ on:
         description: "Comma-separated tl;dv meeting IDs to insert and process"
         required: true
         type: string
-        default: "6ae49bb7f065bd0013edc91e,6adb6138ce7b1800134b914d"
+        default: "6ae49bb7f065bd0013edc91e"
       dry_run:
         description: "Keep true for read-only dry-run; set false ONLY after approving dry-run output"
         required: true

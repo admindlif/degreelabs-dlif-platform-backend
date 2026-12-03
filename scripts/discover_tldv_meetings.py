@@ -67,27 +67,23 @@ _REQUIRED_KEYWORD = "dlif"
 # never collide with canonical DISCOVER sessions (0..12).
 _DOUBT_CLEARING_SEQUENCE_BASE = 1000
 
-# Explicit legacy mapping for verified historical Batch 1 doubt-clearing/additional
-# meetings recorded before the "Batch XX" naming convention was adopted.
+# Explicit legacy mapping for verified historical Batch 1 additional sessions
+# recorded before the "Batch XX" naming convention was adopted.
+# Legacy Revision / (Review) meetings are intentionally excluded here and handled
+# only when explicitly confirmed.
 _LEGACY_DOUBT_CLEARING_BATCH_OVERRIDES: dict[str, int] = {
-    "6adb6138ce7b1800134b914d": 1,  # DLIF-Discover Session-09(Revision)|Strategy Review (Oct 23, 2026)
-    "6adf55b9d523fd0013987cd4": 1,  # DLIF-Discover Session 10(Review)|Proposal Architecture (Oct 26, 2026)
     "6ae49bb7f065bd0013edc91e": 1,  # DLIF-Discover Session 09(Additional Session-02)|Strategy Review (Oct 30, 2026)
 }
 
-# Patterns that explicitly identify an additional / doubt-clearing / revision recording.
-# Canonical session titles like "Strategy Review", "Strategic Choice Review",
-# "Final DISCOVER Review", and "Pack Review" are intentionally NOT matched here.
+# Patterns that explicitly identify an additional / doubt-clearing recording.
+# Bracketed "(Additional Session...)" markers are matched across case, spacing,
+# and hyphen variations. Canonical or legacy titles containing "Review" or
+# "Revision" are intentionally NOT auto-classified as doubt_clearing.
 _DOUBT_CLEARING_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\badditional\s+session(?:[ -]*\d+)?\b", re.I),
+    re.compile(r"\(\s*additional[\s_-]*session(?:[\s_-]*\d+)?\s*\)", re.I),
+    re.compile(r"\(\s*doubt[\s_-]*clearing(?:\s+session)?\s*\)", re.I),
     re.compile(r"\bdoubt[\s-]*clearing\b", re.I),
     re.compile(r"\bdoubt\s+session\b", re.I),
-    re.compile(r"\brevision\b", re.I),
-    re.compile(r"\(\s*review\s*\)", re.I),
-    re.compile(r"\breview\s+session\b", re.I),
-    re.compile(r"\bextra\s+session\b", re.I),
-    re.compile(r"\bremedial\b", re.I),
-    re.compile(r"\bq\s*&\s*a\s+session\b", re.I),
 )
 
 _EXCLUDED_MEETING_MARKERS: tuple[str, ...] = (
