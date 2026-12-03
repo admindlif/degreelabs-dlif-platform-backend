@@ -161,6 +161,45 @@ def delete_object(object_key: str) -> None:
     )
 
 
+def copy_object(
+    source_key: str,
+    destination_key: str,
+) -> None:
+    client = get_r2_client()
+
+    client.copy_object(
+        Bucket=settings.r2_bucket_name,
+        CopySource={"Bucket": settings.r2_bucket_name, "Key": source_key},
+        Key=destination_key,
+    )
+
+
+def head_object(object_key: str) -> dict[str, object] | None:
+    """Return R2 object metadata (content_length, etag, last_modified, content_type) or None if missing."""
+    client = get_r2_client()
+
+    try:
+        resp = client.head_object(
+            Bucket=settings.r2_bucket_name,
+            Key=object_key,
+        )
+        return {
+            "content_length": int(resp.get("ContentLength") or 0),
+            "etag": str(resp.get("ETag") or "").strip('"'),
+            "last_modified": (
+                resp["LastModified"].isoformat()
+                if resp.get("LastModified") is not None
+                else None
+            ),
+            "content_type": resp.get("ContentType"),
+        }
+    except ClientError as exc:
+        error_code = exc.response.get("Error", {}).get("Code", "")
+        if error_code in {"404", "NoSuchKey", "NotFound"}:
+            return None
+        raise
+
+
 def object_exists(object_key: str) -> bool:
     client = get_r2_client()
 
