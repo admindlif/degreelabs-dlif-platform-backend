@@ -180,10 +180,27 @@ jobs:
       - name: Verify backup TOC and test-restore into isolated PostgreSQL container
         run: |
           set -euo pipefail
+          unset DATABASE_URL PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGSSLMODE || true
+
           pg_restore --list "$RAW_FILE" > tmp/db_backups/toc.txt
           grep -E "TABLE DATA public (alembic_version|cohorts|sessions|users|enrollments)" tmp/db_backups/toc.txt > /dev/null
+          echo "Backup TOC object counts (SCHEMA / TYPE / EXTENSION / TABLE DATA):"
+          grep -E "^[0-9]+; .* (SCHEMA|TYPE|EXTENSION|TABLE DATA) " tmp/db_backups/toc.txt | awk '{print $4}' | sort | uniq -c || true
 
           VERIFY_URI="postgresql://postgres:verify_only_local_password@localhost:5432/backup_verify"
+          python - "$VERIFY_URI" <<'EOF'
+          import sys
+          from urllib.parse import urlsplit
+
+          u = urlsplit(sys.argv[1])
+          if u.hostname not in {"localhost", "127.0.0.1"} or u.path.lstrip("/") != "backup_verify":
+              raise RuntimeError(f"Refusing non-isolated restore target: {u.hostname}/{u.path}")
+          EOF
+
+          # Remove the default empty public schema from the disposable backup_verify DB
+          # because pg_dump --schema=public emits `CREATE SCHEMA public;`.
+          psql "$VERIFY_URI" -X -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS public CASCADE;"
+
           pg_restore \
             --dbname="$VERIFY_URI" \
             --no-owner \
