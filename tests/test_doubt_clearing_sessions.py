@@ -1,6 +1,9 @@
 """Tests for Doubt Clearing Recorded Sessions API, batch isolation, and tl;dv sync."""
 
 from datetime import date, datetime, timedelta, timezone
+import os
+import tempfile
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -21,11 +24,22 @@ from app.models.session import (
 )
 from app.models.user import AccountStatus, User, UserRole
 from app.models.week import Week
+from app.services.recording_jobs import get_pending_recording_candidates
 from app.services.tldv import TLDVMeetingData
 from scripts.discover_tldv_meetings import (
+    _extract_cohort_batch_number,
     _is_candidate,
     _resolve_doubt_clearing_cohort,
     classify_tldv_meeting,
+)
+from scripts.remediate_session10_doubt_clearing import (
+    audit_historical_mappings,
+    remediate_session10,
+    rollback_session10,
+)
+from scripts.remediate_session5_recording import (
+    remediate_session5,
+    rollback_session5,
 )
 
 
@@ -439,3 +453,443 @@ def test_doubt_clearing_batch_resolution():
     )
     resolved_unk, reason_unk = _resolve_doubt_clearing_cohort(m_unknown, cohorts, {})
     assert resolved_unk is None and reason_unk is not None
+
+
+def test_production_cohort_code_normalization_and_start_date_guard():
+    """Exact production cohort names/codes ('DLIF'/'BATCH - 01', 'Gama'/'02') and start_date guard."""
+    c_b1 = Cohort(
+        id=uuid4(),
+        program_id=uuid4(),
+        name="DLIF",
+        code="BATCH - 01",
+        start_date=date(2026, 9, 17),
+        status=CohortStatus.ACTIVE,
+    )
+    c_b2 = Cohort(
+        id=uuid4(),
+        program_id=uuid4(),
+        name="Gama",
+        code="02",
+        start_date=date(2026, 11, 6),
+        status=CohortStatus.ACTIVE,
+    )
+    cohorts = [c_b1, c_b2]
+
+    # Normalized batch code variations
+    for code_str, expected in [
+        ("BATCH - 01", 1),
+        ("Batch 01", 1),
+        ("BATCH-01", 1),
+        ("BATCH_01", 1),
+        ("B01", 1),
+        ("01", 1),
+        ("1", 1),
+        ("02", 2),
+        ("2026", None),
+    ]:
+        probe = Cohort(id=uuid4(), program_id=uuid4(), name="DLIF", code=code_str)
+        assert _extract_cohort_batch_number(probe) == expected
+
+    # All 3 historical Batch 1 doubt-clearing meetings resolve to DLIF (BATCH - 01)
+    for mid, title, dt in [
+        ("6ae49bb7f065bd0013edc91e", "DLIF-Discover Session 09(Additional Session-02)|Strategy Review", "2026-10-30T13:30:00Z"),
+        ("6adb6138ce7b1800134b914d", "DLIF-Discover Session-09(Revision)|Strategy Review", "2026-10-23T13:30:00Z"),
+        ("6adf55b9d523fd0013987cd4", "DLIF-Discover Session 10(Review)|Proposal Architecture", "2026-10-26T13:30:00Z"),
+    ]:
+        m = TLDVMeetingData(meeting_id=mid, name=title, happened_at=dt, duration_seconds=5000)
+        resolved, reason = _resolve_doubt_clearing_cohort(m, cohorts, {})
+        assert resolved == c_b1 and reason is None
+
+    # Batch 2 (Gama, code='02') resolves explicit Batch 02 title
+    m_gama = TLDVMeetingData(
+        meeting_id="m-gama-dc",
+        name="DLIF Discover Batch 02 Doubt Clearing Session",
+        happened_at="2026-11-20T13:30:00Z",
+        duration_seconds=3600,
+    )
+    resolved_gama, reason_gama = _resolve_doubt_clearing_cohort(m_gama, cohorts, {})
+    assert resolved_gama == c_b2 and reason_gama is None
+
+    # Ambiguous duplicate Batch 1 cohorts must be rejected, never guessed chronologically
+    c_b1_dup = Cohort(
+        id=uuid4(),
+        program_id=uuid4(),
+        name="DLIF Extra",
+        code="B01",
+        start_date=date(2026, 9, 17),
+        status=CohortStatus.ACTIVE,
+    )
+    m_dup = TLDVMeetingData(
+        meeting_id="6ae49bb7f065bd0013edc91e",
+        name="DLIF-Discover Session 09(Additional Session-02)|Strategy Review",
+        happened_at="2026-10-30T13:30:00Z",
+        duration_seconds=5000,
+    )
+    resolved_dup, reason_dup = _resolve_doubt_clearing_cohort(m_dup, [c_b1, c_b1_dup, c_b2], {})
+    assert resolved_dup is None and "Multiple cohorts match Batch 1" in (reason_dup or "")
+
+    # Regular discovery start_date guard: Oct 21 meeting cannot match Gama (start_date=2026-11-06)
+    gama_s10 = DBSession(
+        id=uuid4(),
+        cohort_id=c_b2.id,
+        phase_id=uuid4(),
+        week_id=uuid4(),
+        session_number=10,
+        session_category=SessionCategory.REGULAR,
+        session_type=SessionType.OUTPUT_REVIEW,
+        title="Proposal Architecture",
+        sequence=10,
+    )
+    gama_s10.cohort = c_b2
+    oct21_b1_reg = TLDVMeetingData(
+        meeting_id="6ad8c17478c58d0013c0750c",
+        name="DLIF-Discover Session-10|Proposal Architecture",
+        happened_at="2026-10-21T13:43:16.759Z",
+        duration_seconds=4635,
+    )
+    assert _is_candidate(oct21_b1_reg, gama_s10, set()) is False
+
+    # Timezone boundary checks for Asia/Kolkata (UTC+5:30) start_date=2026-11-06:
+    # 2026-11-05T18:29:59Z == 2026-11-05 23:59:59 IST (predates start_date -> rejected)
+    before_ist_midnight = TLDVMeetingData(
+        meeting_id="m-before-ist",
+        name="DLIF-Discover Session-10|Proposal Architecture",
+        happened_at="2026-11-05T18:29:59Z",
+        duration_seconds=4000,
+    )
+    assert _is_candidate(before_ist_midnight, gama_s10, set()) is False
+
+    # 2026-11-05T19:00:00Z == 2026-11-06 00:30:00 IST (on start_date -> accepted)
+    on_ist_start = TLDVMeetingData(
+        meeting_id="m-on-ist",
+        name="DLIF-Discover Session-10|Proposal Architecture",
+        happened_at="2026-11-05T19:00:00Z",
+        duration_seconds=4000,
+    )
+    assert _is_candidate(on_ist_start, gama_s10, set()) is True
+
+    # Overlapping cohort date windows without batch label -> rejected as ambiguous
+    windows = {
+        c_b1.id: (datetime(2026, 9, 17, tzinfo=timezone.utc), datetime(2026, 12, 31, tzinfo=timezone.utc)),
+        c_b2.id: (datetime(2026, 11, 6, tzinfo=timezone.utc), datetime(2026, 12, 31, tzinfo=timezone.utc)),
+    }
+    m_overlap = TLDVMeetingData(
+        meeting_id="m-overlap-ambig",
+        name="DLIF Doubt Clearing Session",
+        happened_at="2026-11-20T13:30:00Z",
+        duration_seconds=3600,
+    )
+    res_ov, reason_ov = _resolve_doubt_clearing_cohort(m_overlap, cohorts, windows)
+    assert res_ov is None and "Ambiguous date window" in (reason_ov or "")
+
+
+def test_session10_remediation_dry_run_and_execute(db_session: Session, monkeypatch):
+    """Verify Session 10 remediation preserves R2, verifies size, is idempotent, and supports rollback."""
+    os.makedirs("tmp", exist_ok=True)
+    with tempfile.TemporaryDirectory(dir="tmp") as tmp_dir_str:
+        _run_session10_remediation_assertions(db_session, monkeypatch, tmp_dir_str)
+
+
+def _run_session10_remediation_assertions(db_session: Session, monkeypatch, tmp_path: str):
+    from sqlalchemy import delete as sa_delete
+    db_session.execute(sa_delete(Cohort).where(Cohort.code.in_(["BATCH - 01", "02"])))
+    db_session.commit()
+
+    program = Program(id=uuid4(), name="DLIF Prod Fixture", code=f"DLIF-REM-{uuid4().hex[:6]}")
+    phase = Phase(id=uuid4(), program_id=program.id, name="DISCOVER", code="DISCOVER", development_role="THINK", sequence=1, is_active=True)
+    db_session.add_all([program, phase])
+    db_session.flush()
+
+    b1 = Cohort(
+        id=uuid4(),
+        program_id=program.id,
+        name="DLIF",
+        code="BATCH - 01",
+        start_date=date(2026, 9, 17),
+        status=CohortStatus.ACTIVE,
+    )
+    b2 = Cohort(
+        id=uuid4(),
+        program_id=program.id,
+        name="Gama",
+        code="02",
+        start_date=date(2026, 11, 6),
+        status=CohortStatus.ACTIVE,
+    )
+    db_session.add_all([b1, b2])
+    db_session.flush()
+
+    w4 = Week(id=uuid4(), phase_id=phase.id, week_number=4, title="Week 4", sequence=4)
+    db_session.add(w4)
+    db_session.flush()
+
+    b1_s10 = DBSession(
+        id=uuid4(),
+        cohort_id=b1.id,
+        phase_id=phase.id,
+        week_id=w4.id,
+        session_number=10,
+        session_category=SessionCategory.REGULAR,
+        session_type=SessionType.OUTPUT_REVIEW,
+        title="Proposal Architecture",
+        status=SessionStatus.COMPLETED,
+        sequence=10,
+        is_unlocked=True,
+        tldv_meeting_id="6ad8c17478c58d0013c0750c",
+        recording_processing_status=RecordingProcessingStatus.READY,
+    )
+    b2_s10 = DBSession(
+        id=uuid4(),
+        cohort_id=b2.id,
+        phase_id=phase.id,
+        week_id=w4.id,
+        session_number=10,
+        session_category=SessionCategory.REGULAR,
+        session_type=SessionType.OUTPUT_REVIEW,
+        title="Proposal Architecture",
+        description="Preserved academic description",
+        status=SessionStatus.COMPLETED,
+        sequence=10,
+        is_unlocked=True,
+        tldv_meeting_id="6adf55b9d523fd0013987cd4",
+        recording_r2_key="recordings/placeholder/recording.mp4",
+        recording_processing_status=RecordingProcessingStatus.READY,
+    )
+    db_session.add_all([b1_s10, b2_s10])
+    db_session.commit()
+
+    # In-memory R2 store with sizes
+    r2_store: dict[str, dict[str, object]] = {
+        f"recordings/{b2_s10.id}/recording.mp4": {"content_length": 123456, "etag": "abc", "last_modified": "2026-10-26", "content_type": "video/mp4"},
+    }
+    monkeypatch.setattr("scripts.remediation_helpers.head_object", lambda k: r2_store.get(k))
+    monkeypatch.setattr("scripts.remediate_session10_doubt_clearing.head_object", lambda k: r2_store.get(k))
+    monkeypatch.setattr("scripts.remediation_helpers.copy_object", lambda src, dst: r2_store.__setitem__(dst, dict(r2_store[src])) if src in r2_store else None)
+    monkeypatch.setattr("scripts.remediate_session10_doubt_clearing.delete_object", lambda k: r2_store.pop(k, None))
+
+    class _FakeTldvClient:
+        def get_transcript(self, meeting_id: str):
+            return SimpleNamespace(
+                has_transcript=True,
+                status="ready",
+                segments=[SimpleNamespace(speaker="Nadia Shariff", text="Good evening.", start_time=1.0, end_time=3.0)],
+            )
+
+        def get_recording_playback(self, meeting_id: str):
+            return SimpleNamespace(
+                has_recording=True,
+                status="ready",
+                playback_url="https://example.invalid/mock.mp4",
+                duration_seconds=6540,
+            )
+
+    monkeypatch.setattr("scripts.remediation_helpers.get_tldv_client", lambda: _FakeTldvClient())
+
+    # Audit detects cross-batch misassociation
+    audit = audit_historical_mappings(
+        db_session,
+        meetings_by_id={
+            "6adf55b9d523fd0013987cd4": TLDVMeetingData(
+                meeting_id="6adf55b9d523fd0013987cd4",
+                name="DLIF-Discover Session 10(Review)|Proposal Architecture",
+                happened_at="2026-10-26T13:30:00Z",
+                duration_seconds=6540,
+            )
+        },
+    )
+    assert any(item["session_id"] == str(b2_s10.id) for item in audit)
+
+    # 1. Dry-run makes zero DB or R2 mutations
+    dry_plan = remediate_session10(db_session, execute=False, backup_dir=str(tmp_path), source_session_id=b2_s10.id)
+    assert dry_plan["mode"] == "DRY_RUN"
+    assert dry_plan["source_r2_exists"] is True
+    assert dry_plan["transcript_segments_count"] == 1
+    assert dry_plan["duration_seconds"] == 6540
+    assert f"recordings/{b2_s10.id}/recording.mp4" in r2_store
+
+    # 2. Simulate R2 copy size mismatch failure -> DB and source R2 remain untouched
+    monkeypatch.setattr(
+        "scripts.remediation_helpers.copy_object",
+        lambda src, dst: r2_store.__setitem__(dst, {"content_length": 10, "etag": "bad"}),
+    )
+    try:
+        remediate_session10(db_session, execute=True, backup_dir=str(tmp_path), source_session_id=b2_s10.id)
+        assert False, "Expected size mismatch RuntimeError"
+    except RuntimeError as exc:
+        assert "size mismatch" in str(exc)
+    db_session.refresh(b2_s10)
+    assert b2_s10.tldv_meeting_id == "6adf55b9d523fd0013987cd4"
+    assert f"recordings/{b2_s10.id}/recording.mp4" in r2_store
+
+    # Restore valid copy_object and execute remediation
+    monkeypatch.setattr("scripts.remediation_helpers.copy_object", lambda src, dst: r2_store.__setitem__(dst, dict(r2_store[src])) if src in r2_store else None)
+    exec_res = remediate_session10(db_session, execute=True, backup_dir=str(tmp_path), source_session_id=b2_s10.id)
+    assert exec_res["mode"] == "EXECUTE"
+    assert exec_res["r2_copied"] is True
+    assert exec_res["source_r2_deleted"] is True
+
+    new_dc_id = exec_res["new_doubt_clearing_session_id"]
+    assert f"recordings/{new_dc_id}/recording.mp4" in r2_store
+    assert f"recordings/{b2_s10.id}/recording.mp4" not in r2_store
+
+    db_session.refresh(b1_s10)
+    db_session.refresh(b2_s10)
+    assert b1_s10.tldv_meeting_id == "6ad8c17478c58d0013c0750c"
+    assert b2_s10.description == "Preserved academic description"
+    assert b2_s10.tldv_meeting_id is None
+    assert b2_s10.recording_r2_key is None
+    assert b2_s10.transcript_data is None
+    assert b2_s10.recording_processing_status == RecordingProcessingStatus.PENDING
+
+    # Pending recording jobs must NOT pick up cleared Batch 2 Session 10
+    pending_ids = {s.id for s in get_pending_recording_candidates(db_session, limit=100)}
+    assert b2_s10.id not in pending_ids
+
+    # Repeated execution cleans up a stale old R2 object if a prior run crashed before delete
+    r2_store[f"recordings/{b2_s10.id}/recording.mp4"] = {"content_length": 123456, "etag": "abc"}
+    repeat_res = remediate_session10(db_session, execute=True, backup_dir=str(tmp_path), source_session_id=b2_s10.id)
+    assert repeat_res["mode"] == "ALREADY_REMEDIATED"
+    assert repeat_res["cleaned_stale_source_r2"] is True
+    assert f"recordings/{b2_s10.id}/recording.mp4" not in r2_store
+
+    # Rollback removes new doubt-clearing row & R2 copy, keeps Batch 2 isolated
+    rb_res = rollback_session10(db_session, exec_res["backup_file"])
+    assert rb_res["mode"] == "ROLLBACK"
+    assert rb_res["removed_doubt_clearing_session"] is True
+    assert rb_res["batch2_s10_kept_isolated"] is True
+    assert f"recordings/{new_dc_id}/recording.mp4" not in r2_store
+    db_session.refresh(b2_s10)
+    assert b2_s10.tldv_meeting_id is None
+
+
+def test_session5_remediation_dry_run_execute_and_rollback(db_session: Session, monkeypatch):
+    """Verify Session 5 remediation archives Oct 9, promotes Oct 10 to Batch 1, and isolates Batch 2."""
+    os.makedirs("tmp", exist_ok=True)
+    with tempfile.TemporaryDirectory(dir="tmp") as tmp_dir_str:
+        _run_session5_remediation_assertions(db_session, monkeypatch, tmp_dir_str)
+
+
+def _run_session5_remediation_assertions(db_session: Session, monkeypatch, tmp_path: str):
+    from sqlalchemy import delete as sa_delete
+    db_session.execute(sa_delete(Cohort).where(Cohort.code.in_(["BATCH - 01", "02"])))
+    db_session.commit()
+
+    program = Program(id=uuid4(), name="DLIF Prod S5", code=f"DLIF-S5-{uuid4().hex[:6]}")
+    phase = Phase(id=uuid4(), program_id=program.id, name="DISCOVER", code="DISCOVER", development_role="THINK", sequence=1, is_active=True)
+    db_session.add_all([program, phase])
+    db_session.flush()
+
+    b1 = Cohort(id=uuid4(), program_id=program.id, name="DLIF", code="BATCH - 01", start_date=date(2026, 9, 17), status=CohortStatus.ACTIVE)
+    b2 = Cohort(id=uuid4(), program_id=program.id, name="Gama", code="02", start_date=date(2026, 11, 6), status=CohortStatus.ACTIVE)
+    db_session.add_all([b1, b2])
+    db_session.flush()
+
+    w2 = Week(id=uuid4(), phase_id=phase.id, week_number=2, title="Week 2", sequence=2)
+    db_session.add(w2)
+    db_session.flush()
+
+    b1_s5 = DBSession(
+        id=uuid4(),
+        cohort_id=b1.id,
+        phase_id=phase.id,
+        week_id=w2.id,
+        session_number=5,
+        session_category=SessionCategory.REGULAR,
+        session_type=SessionType.LEARN_WORK,
+        title="What Would Have To Be True?",
+        status=SessionStatus.COMPLETED,
+        sequence=5,
+        is_unlocked=True,
+        tldv_meeting_id="6ac8ef76bc5e95001347e6a6",
+        recording_duration_seconds=2916,
+        recording_processing_status=RecordingProcessingStatus.READY,
+    )
+    b2_s5 = DBSession(
+        id=uuid4(),
+        cohort_id=b2.id,
+        phase_id=phase.id,
+        week_id=w2.id,
+        session_number=5,
+        session_category=SessionCategory.REGULAR,
+        session_type=SessionType.LEARN_WORK,
+        title="What Would Have To Be True?",
+        description="Batch 2 Session 5 academic description",
+        status=SessionStatus.COMPLETED,
+        sequence=5,
+        is_unlocked=True,
+        tldv_meeting_id="6aca23e8119a8a001399e35b",
+        recording_processing_status=RecordingProcessingStatus.READY,
+    )
+    db_session.add_all([b1_s5, b2_s5])
+    db_session.commit()
+
+    r2_store: dict[str, dict[str, object]] = {
+        f"recordings/{b1_s5.id}/recording.mp4": {"content_length": 111111, "etag": "oct9"},
+        f"recordings/{b2_s5.id}/recording.mp4": {"content_length": 222222, "etag": "oct10"},
+    }
+    monkeypatch.setattr("scripts.remediation_helpers.head_object", lambda k: r2_store.get(k))
+    monkeypatch.setattr("scripts.remediate_session5_recording.head_object", lambda k: r2_store.get(k))
+    monkeypatch.setattr("scripts.remediation_helpers.copy_object", lambda src, dst: r2_store.__setitem__(dst, dict(r2_store[src])) if src in r2_store else None)
+    monkeypatch.setattr("scripts.remediate_session5_recording.delete_object", lambda k: r2_store.pop(k, None))
+
+    class _FakeTldvClient:
+        def get_transcript(self, meeting_id: str):
+            return SimpleNamespace(
+                has_transcript=True,
+                status="ready",
+                segments=[SimpleNamespace(speaker="Shrenik Parmar", text="Welcome to Oct 10.", start_time=1.0, end_time=4.0)],
+            )
+
+        def get_recording_playback(self, meeting_id: str):
+            return SimpleNamespace(
+                has_recording=True,
+                status="ready",
+                playback_url="https://example.invalid/oct10.mp4",
+                duration_seconds=5672,
+            )
+
+    monkeypatch.setattr("scripts.remediation_helpers.get_tldv_client", lambda: _FakeTldvClient())
+
+    # 1. Dry-run
+    dry_res = remediate_session5(db_session, execute=False, backup_dir=str(tmp_path), program_id=program.id)
+    assert dry_res["mode"] == "DRY_RUN"
+    assert dry_res["duration_seconds"] == 5672
+    assert dry_res["transcript_segments_count"] == 1
+
+    # 2. Execute
+    exec_res = remediate_session5(db_session, execute=True, backup_dir=str(tmp_path), program_id=program.id)
+    assert exec_res["mode"] == "EXECUTE"
+    assert exec_res["archived_oct9"] is True
+    assert exec_res["copied_oct10"] is True
+    assert exec_res["batch2_r2_deleted"] is True
+
+    archive_key = f"recordings/{b1_s5.id}/archive/6ac8ef76bc5e95001347e6a6_recording.mp4"
+    assert archive_key in r2_store
+    assert r2_store[f"recordings/{b1_s5.id}/recording.mp4"]["content_length"] == 222222
+    assert f"recordings/{b2_s5.id}/recording.mp4" not in r2_store
+
+    db_session.refresh(b1_s5)
+    db_session.refresh(b2_s5)
+    assert b1_s5.tldv_meeting_id == "6aca23e8119a8a001399e35b"
+    assert b1_s5.recording_duration_seconds == 5672
+    assert isinstance(b1_s5.transcript_data, list) and len(b1_s5.transcript_data) == 1
+    assert b2_s5.tldv_meeting_id is None
+    assert b2_s5.description == "Batch 2 Session 5 academic description"
+    assert b2_s5.recording_processing_status == RecordingProcessingStatus.PENDING
+
+    # 3. Idempotent retry also cleans up a stale old Batch 2 R2 object if left behind
+    r2_store[f"recordings/{b2_s5.id}/recording.mp4"] = {"content_length": 222222, "etag": "oct10"}
+    repeat_res = remediate_session5(db_session, execute=True, backup_dir=str(tmp_path), program_id=program.id)
+    assert repeat_res["mode"] == "ALREADY_REMEDIATED"
+    assert repeat_res["cleaned_stale_source_r2"] is True
+    assert f"recordings/{b2_s5.id}/recording.mp4" not in r2_store
+
+    # 4. Rollback restores Batch 1 from archive without restoring Batch 2 cross-batch access
+    rb_res = rollback_session5(db_session, exec_res["backup_file"])
+    assert rb_res["mode"] == "ROLLBACK"
+    assert rb_res["batch1_s5_restored_meeting_id"] == "6ac8ef76bc5e95001347e6a6"
+    assert rb_res["batch1_r2_restored_from_archive"] is True
+    assert rb_res["batch2_s5_kept_isolated"] is True
+    assert r2_store[f"recordings/{b1_s5.id}/recording.mp4"]["content_length"] == 111111
+    db_session.refresh(b2_s5)
+    assert b2_s5.tldv_meeting_id is None

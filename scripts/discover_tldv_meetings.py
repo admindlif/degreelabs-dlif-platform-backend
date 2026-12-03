@@ -23,15 +23,18 @@ Security:
 """
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 from pathlib import Path
 import re
 import sys
+from zoneinfo import ZoneInfo
 
 backend_dir = Path(__file__).resolve().parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
+
+from app.core.config import settings
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import joinedload
@@ -136,10 +139,14 @@ def parse_happened_at(raw: str | None) -> datetime | None:
 
 def _extract_batch_number(text: str | None) -> int | None:
     """
-    Extract the numeric batch number from a cohort name or meeting title.
+    Extract the numeric batch number from a cohort name, cohort code, or meeting title.
 
     Examples:
         "Batch 02"                                            -> 2
+        "BATCH - 01"                                          -> 1
+        "BATCH-01"                                            -> 1
+        "BATCH_01"                                            -> 1
+        "B01"                                                 -> 1
         "DLIF Batch 2"                                        -> 2
         "DLIF Induction (Batch 02)"                           -> 2
         "DLIF Discover Batch 2 Session-02|Problem Framing..." -> 2
@@ -148,8 +155,44 @@ def _extract_batch_number(text: str | None) -> int | None:
     """
     if not text:
         return None
-    m = re.search(r"\bbatch[ -]*0*(\d+)\b", text, re.I)
-    return int(m.group(1)) if m else None
+    m = re.search(r"\bbatch[\s_-]*0*(\d+)\b", text, re.I)
+    if m:
+        return int(m.group(1))
+    m_short = re.search(r"\bb[\s_-]*0*(\d+)\b", text, re.I)
+    if m_short:
+        return int(m_short.group(1))
+    return None
+
+
+def _extract_cohort_batch_number(cohort: Cohort | None) -> int | None:
+    """
+    Extract a normalized batch number from a Cohort's name or code.
+
+    Supports cohort names ("Batch 01", "DLIF Batch 2") and normalized cohort codes
+    ("BATCH - 01", "BATCH-01", "BATCH_01", "B01", "01", "1", "02") while ignoring
+    4-digit year codes like "2026".
+    """
+    if cohort is None:
+        return None
+
+    from_name = _extract_batch_number(getattr(cohort, "name", None))
+    if from_name is not None:
+        return from_name
+
+    raw_code = (getattr(cohort, "code", None) or "").strip()
+    if not raw_code:
+        return None
+
+    from_code = _extract_batch_number(raw_code)
+    if from_code is not None:
+        return from_code
+
+    if raw_code.isdigit():
+        num = int(raw_code)
+        if 1 <= num <= 999:
+            return num
+
+    return None
 
 
 def _is_excluded_meeting(name: str | None) -> bool:
@@ -219,6 +262,14 @@ def _is_candidate(
     if classify_tldv_meeting(meeting) == "doubt_clearing":
         return False
 
+    happened_at = parse_happened_at(meeting.happened_at)
+    cohort = getattr(session, "cohort", None) if hasattr(session, "cohort") else None
+    cohort_start_date = getattr(cohort, "start_date", None) if cohort else None
+    if happened_at is not None and cohort_start_date is not None:
+        # Reject meetings that predate the cohort's start_date in the program timezone.
+        if happened_at < _cohort_start_utc(cohort_start_date):
+            return False
+
     name_lower = (meeting.name or "").lower()
 
     # 1. Direct Google Meet Conference ID match (Highest confidence: 95%+)
@@ -230,11 +281,10 @@ def _is_candidate(
             return True
 
     # 2. Batch Number Consistency Check:
-    # If the session's cohort specifies a batch number (e.g. Batch 02)
+    # If the session's cohort specifies a batch number (via name or code, e.g. "BATCH - 01" or "02")
     # AND the meeting title also specifies a batch number (e.g. Batch 01),
     # disqualify immediately to prevent cross-batch contamination.
-    cohort_name = getattr(session.cohort, "name", None) if hasattr(session, "cohort") and session.cohort else None
-    cohort_batch_num = _extract_batch_number(cohort_name)
+    cohort_batch_num = _extract_cohort_batch_number(cohort)
     meeting_batch_num = _extract_batch_number(meeting.name)
 
     if cohort_batch_num is not None and meeting_batch_num is not None:
@@ -309,8 +359,8 @@ def _disambiguate_candidates(
             candidates = title_matches
 
     # 2. Prefer candidate explicitly matching the cohort's batch number
-    cohort_name = getattr(session.cohort, "name", None) if hasattr(session, "cohort") and session.cohort else None
-    cohort_batch_num = _extract_batch_number(cohort_name)
+    cohort = getattr(session, "cohort", None) if hasattr(session, "cohort") else None
+    cohort_batch_num = _extract_cohort_batch_number(cohort)
     if cohort_batch_num is not None:
         batch_matches = [
             m for m in candidates
@@ -352,6 +402,24 @@ def _disambiguate_candidates(
     return candidates
 
 
+def _cohort_start_utc(start_date: date) -> datetime:
+    """Convert a cohort calendar start_date in the program timezone to UTC."""
+    tz = ZoneInfo(settings.google_calendar_timezone)
+    return datetime(
+        start_date.year, start_date.month, start_date.day,
+        0, 0, 0, tzinfo=tz,
+    ).astimezone(timezone.utc)
+
+
+def _cohort_end_utc(end_date: date) -> datetime:
+    """Convert a cohort calendar end_date in the program timezone to UTC."""
+    tz = ZoneInfo(settings.google_calendar_timezone)
+    return datetime(
+        end_date.year, end_date.month, end_date.day,
+        23, 59, 59, tzinfo=tz,
+    ).astimezone(timezone.utc)
+
+
 def _build_cohort_date_windows(
     cohorts: list[Cohort],
     regular_sessions: list[DBSession],
@@ -370,23 +438,9 @@ def _build_cohort_date_windows(
         ends: list[datetime] = []
 
         if cohort.start_date:
-            starts.append(
-                datetime(
-                    cohort.start_date.year,
-                    cohort.start_date.month,
-                    cohort.start_date.day,
-                    0, 0, 0, tzinfo=timezone.utc,
-                )
-            )
+            starts.append(_cohort_start_utc(cohort.start_date))
         if cohort.end_date:
-            ends.append(
-                datetime(
-                    cohort.end_date.year,
-                    cohort.end_date.month,
-                    cohort.end_date.day,
-                    23, 59, 59, tzinfo=timezone.utc,
-                )
-            )
+            ends.append(_cohort_end_utc(cohort.end_date))
 
         for s in sessions_by_cohort.get(cohort.id, []):
             if s.start_at:
@@ -423,13 +477,8 @@ def _resolve_doubt_clearing_cohort(
     if target_batch is not None:
         matched = [
             c for c in cohorts
-            if _extract_batch_number(c.name) == target_batch
+            if _extract_cohort_batch_number(c) == target_batch
         ]
-        if not matched:
-            matched = [
-                c for c in cohorts
-                if c.code and c.code.strip().isdigit() and int(c.code.strip()) == target_batch
-            ]
         if len(matched) == 1:
             return matched[0], None
         if len(matched) > 1:

@@ -1,0 +1,136 @@
+name: Remediate Production Mappings
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Remediation action to run"
+        required: true
+        type: choice
+        default: "audit"
+        options:
+          - audit
+          - session5_dry_run
+          - session10_dry_run
+          - session5_execute
+          - session10_execute
+      dry_run:
+        description: "Keep true for read-only dry-run; set false ONLY for approved execution"
+        required: true
+        type: boolean
+        default: true
+      confirm_execute:
+        description: "Type EXECUTE to confirm production mutation (required when dry_run is false)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: process-recordings
+  cancel-in-progress: false
+
+jobs:
+  remediate:
+    name: Production Mapping Audit & Remediation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      ENVIRONMENT: production
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TLDV_API_KEY: ${{ secrets.TLDV_API_KEY }}
+      TLDV_MOCK_MODE: "false"
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY || 'ci-dummy-secret-key-at-least-32-characters-long' }}
+      FRONTEND_BASE_URL: ${{ secrets.FRONTEND_BASE_URL || 'https://fellow.degreelabs.com' }}
+      EMAIL_FROM_ADDRESS: ${{ secrets.EMAIL_FROM_ADDRESS || 'notifications@degreelabs.com' }}
+      EMAIL_FROM_NAME: ${{ secrets.EMAIL_FROM_NAME || 'DegreeLabs DLIF' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate production DB, R2 bucket, and execution guardrails
+        run: |
+          python - <<'EOF'
+          import os, sys
+          from urllib.parse import urlsplit
+
+          db_url = os.environ.get("DATABASE_URL", "").strip()
+          if not db_url:
+              print("::error::DATABASE_URL secret is missing.")
+              sys.exit(1)
+          parsed_db = urlsplit(db_url)
+          host = (parsed_db.hostname or "").lower()
+          if not host or host in {"localhost", "127.0.0.1"}:
+              print(f"::error::Refusing to run against non-production DB host: {host}")
+              sys.exit(1)
+          print(f"Validated production DB host: {host}, database: {parsed_db.path.lstrip('/')}")
+
+          bucket = os.environ.get("R2_BUCKET_NAME", "").strip()
+          endpoint = os.environ.get("R2_ENDPOINT", "").strip()
+          if not bucket or not endpoint:
+              print("::error::R2_BUCKET_NAME or R2_ENDPOINT is missing.")
+              sys.exit(1)
+          print(f"Validated R2 bucket: {bucket}")
+
+          action = "${{ github.event.inputs.action }}"
+          dry_run = "${{ github.event.inputs.dry_run }}" == "true"
+          confirm = "${{ github.event.inputs.confirm_execute }}".strip()
+
+          if action in {"session5_execute", "session10_execute"}:
+              if dry_run:
+                  print("::error::Execute action selected while dry_run=true. Set dry_run=false to execute.")
+                  sys.exit(1)
+              if confirm != "EXECUTE":
+                  print("::error::confirm_execute must equal EXECUTE for mutating actions.")
+                  sys.exit(1)
+          EOF
+
+      - name: Run selected remediation or audit step
+        run: |
+          mkdir -p tmp/remediation_backups
+          ACTION="${{ github.event.inputs.action }}"
+          case "$ACTION" in
+            audit)
+              python scripts/remediate_session10_doubt_clearing.py --audit-only
+              ;;
+            session5_dry_run)
+              python scripts/remediate_session5_recording.py
+              ;;
+            session10_dry_run)
+              python scripts/remediate_session10_doubt_clearing.py
+              ;;
+            session5_execute)
+              python scripts/remediate_session5_recording.py --execute --yes --backup-dir tmp/remediation_backups
+              ;;
+            session10_execute)
+              python scripts/remediate_session10_doubt_clearing.py --execute --yes --backup-dir tmp/remediation_backups
+              ;;
+            *)
+              echo "::error::Unknown action: $ACTION"
+              exit 1
+              ;;
+          esac
+
+      - name: Upload targeted remediation backup artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remediation-backups-${{ github.run_id }}
+          path: tmp/remediation_backups/
+          if-no-files-found: ignore
+          retention-days: 30
