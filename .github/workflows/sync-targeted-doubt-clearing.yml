@@ -1,0 +1,184 @@
+name: Sync Targeted Doubt Clearing Sessions
+
+on:
+  workflow_dispatch:
+    inputs:
+      meeting_ids:
+        description: "Comma-separated tl;dv meeting IDs to insert and process"
+        required: true
+        type: string
+        default: "6ae49bb7f065bd0013edc91e"
+      dry_run:
+        description: "Keep true for read-only dry-run; set false ONLY after approving dry-run output"
+        required: true
+        type: boolean
+        default: true
+      confirm_execute:
+        description: "Type EXECUTE to confirm targeted production insert + R2 processing"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: process-recordings
+  cancel-in-progress: false
+
+jobs:
+  sync-targeted:
+    name: Targeted Doubt-Clearing Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      ENVIRONMENT: production
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      TLDV_API_KEY: ${{ secrets.TLDV_API_KEY }}
+      TLDV_MOCK_MODE: "false"
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY || 'ci-dummy-secret-key-at-least-32-characters-long' }}
+      FRONTEND_BASE_URL: ${{ secrets.FRONTEND_BASE_URL || 'https://fellow.degreelabs.com' }}
+      EMAIL_FROM_ADDRESS: ${{ secrets.EMAIL_FROM_ADDRESS || 'notifications@degreelabs.com' }}
+      EMAIL_FROM_NAME: ${{ secrets.EMAIL_FROM_NAME || 'DegreeLabs DLIF' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install FFmpeg
+        uses: FedericoCarboni/setup-ffmpeg@v3
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate production environment and execution guardrails
+        run: |
+          python - <<'EOF'
+          import os, sys
+          from urllib.parse import urlsplit
+
+          db_url = os.environ.get("DATABASE_URL", "").strip()
+          if not db_url:
+              print("::error::DATABASE_URL secret is missing.")
+              sys.exit(1)
+          host = (urlsplit(db_url).hostname or "").lower()
+          if not host or host in {"localhost", "127.0.0.1"}:
+              print(f"::error::Refusing non-production DB host: {host}")
+              sys.exit(1)
+
+          for key in ("TLDV_API_KEY", "R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_NAME", "R2_ENDPOINT"):
+              if not os.environ.get(key, "").strip():
+                  print(f"::error::Missing required secret: {key}")
+                  sys.exit(1)
+
+          meeting_ids = [m.strip() for m in "${{ github.event.inputs.meeting_ids }}".split(",") if m.strip()]
+          if not meeting_ids:
+              print("::error::meeting_ids must not be empty.")
+              sys.exit(1)
+
+          dry_run = "${{ github.event.inputs.dry_run }}" == "true"
+          confirm = "${{ github.event.inputs.confirm_execute }}".strip()
+          if not dry_run and confirm != "EXECUTE":
+              print("::error::confirm_execute must equal EXECUTE when dry_run=false.")
+              sys.exit(1)
+
+          print(f"Validated production DB host={host}, R2 bucket={os.environ['R2_BUCKET_NAME']}, targeted meetings={len(meeting_ids)}, dry_run={dry_run}")
+          EOF
+
+      - name: Discover and insert targeted doubt-clearing metadata (insert-only)
+        run: |
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python scripts/discover_tldv_meetings.py \
+              --doubt-clearing-only \
+              --meeting-ids "${{ github.event.inputs.meeting_ids }}" \
+              --insert-only
+          else
+            python scripts/discover_tldv_meetings.py \
+              --doubt-clearing-only \
+              --meeting-ids "${{ github.event.inputs.meeting_ids }}" \
+              --insert-only \
+              --execute --yes
+          fi
+
+      - name: Process R2 video and transcript ONLY for targeted doubt-clearing sessions
+        if: github.event.inputs.dry_run == 'false'
+        run: |
+          python - <<'EOF'
+          import json
+          from sqlalchemy import select
+          from sqlalchemy.orm import joinedload
+          from app.db.session import SessionLocal
+          from app.models.session import RecordingProcessingStatus, Session as DBSession, SessionCategory
+          from app.services.r2_storage import object_exists
+          from app.services.recording_processor import process_session_recording_to_r2
+          from app.services.tldv import get_tldv_client
+
+          target_ids = [
+              m.strip()
+              for m in "${{ github.event.inputs.meeting_ids }}".split(",")
+              if m.strip()
+          ]
+
+          with SessionLocal() as db:
+              sessions = db.scalars(
+                  select(DBSession)
+                  .options(joinedload(DBSession.cohort))
+                  .where(
+                      DBSession.session_category == SessionCategory.DOUBT_CLEARING,
+                      DBSession.tldv_meeting_id.in_(target_ids),
+                  )
+              ).all()
+
+              if len(sessions) != len(target_ids):
+                  found = {s.tldv_meeting_id for s in sessions}
+                  raise RuntimeError(f"Expected all {target_ids} in DB as doubt_clearing; missing {set(target_ids) - found}")
+
+              tldv_client = get_tldv_client()
+              results = []
+              for s in sessions:
+                  r2_key = f"recordings/{s.id}/recording.mp4"
+                  if object_exists(r2_key):
+                      proc_status = "already_in_r2_skipped"
+                  else:
+                      res = process_session_recording_to_r2(s.id, db=db)
+                      proc_status = res.status.value
+
+                  db.refresh(s)
+                  if not s.transcript_data and tldv_client is not None:
+                      tr = tldv_client.get_transcript(s.tldv_meeting_id)
+                      if tr.has_transcript and tr.segments:
+                          s.transcript_data = [
+                              {
+                                  "speaker": seg.speaker,
+                                  "text": seg.text,
+                                  "start_time": seg.start_time,
+                                  "end_time": seg.end_time,
+                              }
+                              for seg in tr.segments
+                          ]
+                          db.commit()
+
+                  results.append({
+                      "session_id": str(s.id),
+                      "cohort_name": s.cohort.name if s.cohort else None,
+                      "cohort_code": s.cohort.code if s.cohort else None,
+                      "session_category": s.session_category.value,
+                      "related_session_number": s.related_session_number,
+                      "tldv_meeting_id": s.tldv_meeting_id,
+                      "processing_status": proc_status,
+                      "r2_key": r2_key,
+                      "r2_exists": object_exists(r2_key),
+                      "transcript_segments": len(s.transcript_data) if isinstance(s.transcript_data, list) else 0,
+                  })
+
+          print(json.dumps(results, indent=2))
+          EOF

@@ -370,9 +370,21 @@ def test_tldv_classification_and_regular_guard():
     )
 
     assert classify_tldv_meeting(m_add) == "doubt_clearing"
-    assert classify_tldv_meeting(m_rev) == "doubt_clearing"
-    assert classify_tldv_meeting(m_mod_rev) == "doubt_clearing"
     assert classify_tldv_meeting(m_b2_dc) == "doubt_clearing"
+
+    # Bracketed (Additional Session...) variations (case, spacing, hyphen)
+    for variant in (
+        "DLIF Discover Batch 02 (Additional Session)|Review",
+        "DLIF Discover Batch 02 (Additional Session-01)|Topic",
+        "DLIF Discover Batch 02 (additional  session 1)|Topic",
+    ):
+        assert classify_tldv_meeting(
+            TLDVMeetingData(meeting_id=f"var-{variant}", name=variant, duration_seconds=3600)
+        ) == "doubt_clearing"
+
+    # Legacy Revision / (Review) meetings MUST NOT be auto-classified as doubt_clearing
+    assert classify_tldv_meeting(m_rev) != "doubt_clearing"
+    assert classify_tldv_meeting(m_mod_rev) != "doubt_clearing"
 
     # Regular sessions containing "Review" in canonical titles MUST stay regular
     m_reg_s6 = TLDVMeetingData(
@@ -415,12 +427,12 @@ def test_doubt_clearing_batch_resolution():
     c3 = Cohort(id=uuid4(), program_id=uuid4(), name="Batch 03", code="B3")
     cohorts = [c1, c2, c3]
 
-    # Legacy Batch 1 override
+    # Legacy Batch 1 override (verified Additional Session-02)
     m_legacy = TLDVMeetingData(
-        meeting_id="6adb6138ce7b1800134b914d",
-        name="DLIF-Discover Session-09(Revision)|Strategy Review",
-        happened_at="Fri Oct 23 2026 13:30:00 GMT+0000",
-        duration_seconds=4610,
+        meeting_id="6ae49bb7f065bd0013edc91e",
+        name="DLIF-Discover Session 09(Additional Session-02)|Strategy Review",
+        happened_at="Fri Oct 30 2026 13:30:00 GMT+0000",
+        duration_seconds=6932,
     )
     resolved, reason = _resolve_doubt_clearing_cohort(m_legacy, cohorts, {})
     assert resolved == c1 and reason is None
@@ -490,15 +502,15 @@ def test_production_cohort_code_normalization_and_start_date_guard():
         probe = Cohort(id=uuid4(), program_id=uuid4(), name="DLIF", code=code_str)
         assert _extract_cohort_batch_number(probe) == expected
 
-    # All 3 historical Batch 1 doubt-clearing meetings resolve to DLIF (BATCH - 01)
-    for mid, title, dt in [
-        ("6ae49bb7f065bd0013edc91e", "DLIF-Discover Session 09(Additional Session-02)|Strategy Review", "2026-10-30T13:30:00Z"),
-        ("6adb6138ce7b1800134b914d", "DLIF-Discover Session-09(Revision)|Strategy Review", "2026-10-23T13:30:00Z"),
-        ("6adf55b9d523fd0013987cd4", "DLIF-Discover Session 10(Review)|Proposal Architecture", "2026-10-26T13:30:00Z"),
-    ]:
-        m = TLDVMeetingData(meeting_id=mid, name=title, happened_at=dt, duration_seconds=5000)
-        resolved, reason = _resolve_doubt_clearing_cohort(m, cohorts, {})
-        assert resolved == c_b1 and reason is None
+    # Verified historical Batch 1 Additional Session-02 resolves to DLIF (BATCH - 01)
+    m_b1_add = TLDVMeetingData(
+        meeting_id="6ae49bb7f065bd0013edc91e",
+        name="DLIF-Discover Session 09(Additional Session-02)|Strategy Review",
+        happened_at="2026-10-30T13:30:00Z",
+        duration_seconds=6932,
+    )
+    resolved, reason = _resolve_doubt_clearing_cohort(m_b1_add, cohorts, {})
+    assert resolved == c_b1 and reason is None
 
     # Batch 2 (Gama, code='02') resolves explicit Batch 02 title
     m_gama = TLDVMeetingData(
