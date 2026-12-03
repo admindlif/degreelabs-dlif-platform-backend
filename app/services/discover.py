@@ -4,9 +4,11 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.session import Session as DBSession, SessionStatus
+from app.models.session import Session as DBSession, SessionCategory, SessionStatus
 from app.models.user import User
 from app.repositories.discover import (
+    get_doubt_clearing_sessions_for_cohort,
+    get_doubt_clearing_sessions_for_parent_session,
     get_next_session_for_cohort,
     get_phase_by_code,
     get_session_by_id_for_cohort,
@@ -18,6 +20,7 @@ from app.schemas.discover import (
     DiscoverOverviewResponse,
     DiscoverProgress,
     DiscoverWeekResponse,
+    DoubtClearingSessionSummary,
     SessionDetailResponse,
     SessionSummary,
 )
@@ -186,6 +189,7 @@ def get_fellow_sessions(
             .where(
                 DBSession.cohort_id == cohort.id,
                 DBSession.phase_id == phase.id,
+                DBSession.session_category == SessionCategory.REGULAR,
             )
             .order_by(
                 DBSession.sequence.asc(),
@@ -197,6 +201,108 @@ def get_fellow_sessions(
         _to_session_summary(session)
         for session in sessions
     ]
+
+
+def _to_doubt_clearing_summary(session: DBSession) -> DoubtClearingSessionSummary:
+    processing_status = getattr(session, "recording_processing_status", None)
+    processing_status_val = (
+        processing_status.value
+        if hasattr(processing_status, "value")
+        else (str(processing_status) if processing_status else None)
+    )
+    session_status_val = (
+        session.status.value
+        if hasattr(session.status, "value")
+        else str(session.status)
+    )
+    category_val = (
+        session.session_category.value
+        if hasattr(session.session_category, "value")
+        else str(getattr(session, "session_category", "doubt_clearing"))
+    )
+
+    has_recording = bool(
+        session.recording_url
+        or getattr(session, "recording_r2_key", None)
+        or getattr(session, "tldv_meeting_id", None)
+    )
+    has_transcript = bool(
+        session.transcript_url
+        or getattr(session, "transcript_data", None)
+        or getattr(session, "tldv_meeting_id", None)
+    )
+
+    return DoubtClearingSessionSummary(
+        id=session.id,
+        title=session.title,
+        description=session.description,
+        start_at=session.start_at,
+        end_at=session.end_at,
+        recording_duration_seconds=getattr(session, "recording_duration_seconds", None),
+        session_number=session.session_number,
+        related_session_number=getattr(session, "related_session_number", None),
+        session_category=category_val,
+        status=session_status_val,
+        is_unlocked=bool(session.is_unlocked),
+        has_recording=has_recording,
+        has_transcript=has_transcript,
+        recording_status=getattr(session, "recording_status", None),
+        recording_processing_status=processing_status_val,
+        recording_url=session.recording_url,
+        transcript_url=session.transcript_url,
+    )
+
+
+def get_fellow_doubt_clearing_sessions(
+    db: Session,
+    current_user: User,
+) -> list[DoubtClearingSessionSummary]:
+    """
+    Return unlocked doubt-clearing/additional recorded sessions for the
+    Fellow's active cohort in reverse chronological order.
+    """
+    enrollment = get_active_enrollment_for_user(db, current_user.id)
+    if not enrollment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active cohort enrollment found for current Fellow.",
+        )
+
+    sessions = get_doubt_clearing_sessions_for_cohort(db, enrollment.cohort_id)
+    return [_to_doubt_clearing_summary(session) for session in sessions]
+
+
+def get_session_doubt_clearing_sessions(
+    db: Session,
+    current_user: User,
+    session_id: UUID,
+) -> list[DoubtClearingSessionSummary]:
+    """
+    Return unlocked doubt-clearing/additional recorded sessions linked to the
+    specified regular session within the authenticated Fellow's active cohort.
+    """
+    enrollment = get_active_enrollment_for_user(db, current_user.id)
+    if not enrollment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active cohort enrollment found for current Fellow.",
+        )
+
+    parent_session = get_session_by_id_for_cohort(db, session_id, enrollment.cohort_id)
+    if not parent_session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Session not found.",
+        )
+
+    require_session_unlocked(parent_session)
+
+    sessions = get_doubt_clearing_sessions_for_parent_session(
+        db,
+        enrollment.cohort_id,
+        parent_session.session_number,
+    )
+    return [_to_doubt_clearing_summary(session) for session in sessions]
 
 
 def get_discover_overview(db: Session, current_user: User) -> DiscoverOverviewResponse:
@@ -413,6 +519,14 @@ def get_session_detail(db: Session, current_user: User, session_id: UUID) -> Ses
             )
             else str(session.session_type)
         ),
+
+        session_category=(
+            session.session_category.value
+            if hasattr(session.session_category, "value")
+            else str(getattr(session, "session_category", "regular"))
+        ),
+
+        related_session_number=getattr(session, "related_session_number", None),
 
         title=session.title,
         description=session.description,

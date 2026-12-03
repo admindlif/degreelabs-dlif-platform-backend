@@ -20,7 +20,7 @@ from app.models.enrollment import Enrollment, EnrollmentStatus
 from app.models.phase import Phase
 from app.models.program import Program
 from app.models.resource import Resource, ResourceType
-from app.models.session import Session as DBSession, SessionStatus, SessionType
+from app.models.session import Session as DBSession, SessionCategory, SessionStatus, SessionType
 from app.models.team import (
     Team,
     TeamMembership,
@@ -757,11 +757,12 @@ def delete_week(week_id: str, db: Session = Depends(get_db), _admin: User = Depe
 
 @router.get(
     "/sessions",
-    summary="List Sessions (filter by cohort_id or week_id)",
+    summary="List Sessions (filter by cohort_id, week_id, or session_category)",
 )
 def list_sessions(
     cohort_id: str | None = None,
     week_id: str | None = None,
+    session_category: str = "regular",
     db: Session = Depends(get_db),
     _admin: User = Depends(
         require_roles(
@@ -771,6 +772,16 @@ def list_sessions(
     ),
 ):
     q = select(DBSession)
+
+    if session_category and session_category != "all":
+        try:
+            cat_enum = SessionCategory(session_category)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid session_category. Expected 'regular', 'doubt_clearing', or 'all'.",
+            ) from exc
+        q = q.where(DBSession.session_category == cat_enum)
 
     if cohort_id:
         q = q.where(
@@ -816,6 +827,16 @@ def list_sessions(
                     "value",
                 )
                 else str(session.session_type)
+            ),
+
+            "session_category": (
+                session.session_category.value
+                if hasattr(session.session_category, "value")
+                else str(getattr(session, "session_category", "regular"))
+            ),
+
+            "related_session_number": getattr(
+                session, "related_session_number", None
             ),
 
             "title": session.title,

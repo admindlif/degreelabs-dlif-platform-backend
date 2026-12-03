@@ -40,6 +40,11 @@ class RecordingProcessingStatus(str, Enum):
     FAILED = "failed"
 
 
+class SessionCategory(str, Enum):
+    REGULAR = "regular"
+    DOUBT_CLEARING = "doubt_clearing"
+
+
 class Session(Base):
     __tablename__ = "sessions"
     __table_args__ = (
@@ -87,6 +92,23 @@ class Session(Base):
         ),
         nullable=False,
         default=SessionType.LEARN_WORK,
+    )
+
+    session_category: Mapped[SessionCategory] = mapped_column(
+        SQLEnum(
+            SessionCategory,
+            name="session_category",
+            values_callable=lambda enum_cls: [item.value for item in enum_cls],
+        ),
+        nullable=False,
+        default=SessionCategory.REGULAR,
+        server_default=text("'regular'"),
+        index=True,
+    )
+
+    related_session_number: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
     )
 
     title: Mapped[str] = mapped_column(

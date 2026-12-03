@@ -8,6 +8,7 @@ from app.models.user import User
 from app.schemas.discover import (
     DiscoverOverviewResponse,
     DiscoverWeekResponse,
+    DoubtClearingSessionSummary,
     SessionDetailResponse,
     SessionSummary,
 )
@@ -20,8 +21,10 @@ from app.schemas.team_resource import (
 from app.services.discover import (
     get_discover_overview,
     get_discover_weeks,
+    get_fellow_doubt_clearing_sessions,
     get_fellow_sessions,
     get_session_detail,
+    get_session_doubt_clearing_sessions,
 )
 from app.services.fellow_context import get_fellow_context
 from app.services.resource import (
@@ -198,6 +201,21 @@ def get_sessions(
         current_user,
     )
 
+
+@router.get(
+    "/doubt-clearing-sessions",
+    response_model=list[DoubtClearingSessionSummary],
+    summary="Get doubt-clearing and additional recorded sessions for authenticated Fellow's active Cohort",
+)
+def get_doubt_clearing_sessions(
+    current_user: User = Depends(require_fellow_portal),
+    db: Session = Depends(get_db),
+) -> list[DoubtClearingSessionSummary]:
+    return get_fellow_doubt_clearing_sessions(
+        db,
+        current_user,
+    )
+
 @router.get(
     "/sessions/{session_id}",
     response_model=SessionDetailResponse,
@@ -254,6 +272,23 @@ def get_session_recording(
     db: Session = Depends(get_db),
 ) -> SessionRecordingPlaybackResponse:
     return get_session_recording_playback_for_fellow(
+        db,
+        current_user,
+        session_id,
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/doubt-clearing-sessions",
+    response_model=list[DoubtClearingSessionSummary],
+    summary="Get doubt-clearing recorded sessions associated with a specific regular Session",
+)
+def get_session_doubt_clearing(
+    session_id: UUID,
+    current_user: User = Depends(require_fellow_portal),
+    db: Session = Depends(get_db),
+) -> list[DoubtClearingSessionSummary]:
+    return get_session_doubt_clearing_sessions(
         db,
         current_user,
         session_id,

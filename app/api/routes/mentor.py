@@ -25,7 +25,7 @@ from app.models.checklist import (
 from app.models.cohort import Cohort
 from app.models.feedback import SubmissionFeedback
 from app.models.phase import Phase
-from app.models.session import Session as DBSessionModel
+from app.models.session import Session as DBSessionModel, SessionCategory
 from app.models.submission import TeamSubmission
 from app.models.team import Team, TeamMembership
 from app.models.user import User, UserRole
@@ -284,7 +284,10 @@ def get_sessions_for_team(
 
     sessions = db.scalars(
         select(DBSessionModel)
-        .where(DBSessionModel.cohort_id == team.cohort_id)
+        .where(
+            DBSessionModel.cohort_id == team.cohort_id,
+            DBSessionModel.session_category == SessionCategory.REGULAR,
+        )
         .order_by(DBSessionModel.session_number.asc())
     ).all()
 
@@ -398,7 +401,7 @@ def team_checklist_overview(
     db: Session = Depends(get_db),
 ):
     from app.services.mentor_checklist import _require_mentor_assigned_to_team
-    from app.models.session import Session as DBSessionModel
+    from app.models.session import Session as DBSessionModel, SessionCategory
     from app.models.week import Week as WeekModel
     from app.models.cohort import Cohort
 
@@ -1070,7 +1073,10 @@ def get_mentor_sessions(
 
     sessions = db.scalars(
         select(DBSessionModel)
-        .where(DBSessionModel.cohort_id.in_(cohort_ids))
+        .where(
+            DBSessionModel.cohort_id.in_(cohort_ids),
+            DBSessionModel.session_category == SessionCategory.REGULAR,
+        )
         .order_by(DBSessionModel.session_number.asc())
     ).all()
 

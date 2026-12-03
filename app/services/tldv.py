@@ -418,6 +418,27 @@ def get_session_recording_playback_for_fellow(
             session.id,
         )
 
+    # Local-only development fallback: if a pre-prepared seekable MP4 exists in
+    # tmp/poc_media, stream it through the authenticated /seekable-stream endpoint
+    # instead of exposing raw tl;dv URLs that lack CORS headers and range support.
+    if not settings.is_production:
+        local_seekable_path = os.path.join(
+            os.getcwd(),
+            "tmp",
+            "poc_media",
+            f"session_{session.id}_seekable.mp4",
+        )
+        if os.path.isfile(local_seekable_path) and os.path.getsize(local_seekable_path) > 0:
+            return SessionRecordingPlaybackResponse(
+                session_id=session.id,
+                has_recording=True,
+                status="ready",
+                playback_url=f"/api/v1/fellow/sessions/{session.id}/seekable-stream",
+                duration_seconds=session.recording_duration_seconds,
+                expires_at=None,
+                provider="local_seekable",
+            )
+
     # 1. tl;dv Meeting ID workflow
     if session.tldv_meeting_id:
         client = get_tldv_client()
