@@ -1,0 +1,250 @@
+name: Backup Production Database
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: backup-production-db
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Logical Backup & Restore Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      verify_pg:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: verify_only_local_password
+          POSTGRES_DB: backup_verify
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      ENVIRONMENT: production
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      SECRET_KEY: ${{ secrets.SECRET_KEY }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_KEY || secrets.SECRET_KEY }}
+      FRONTEND_BASE_URL: ${{ secrets.FRONTEND_BASE_URL || 'https://fellow.degreelabs.com' }}
+      EMAIL_FROM_ADDRESS: ${{ secrets.EMAIL_FROM_ADDRESS || 'notifications@degreelabs.com' }}
+      EMAIL_FROM_NAME: ${{ secrets.EMAIL_FROM_NAME || 'DegreeLabs DLIF' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install PostgreSQL 17 client tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+          pg_dump --version
+
+      - name: Validate production Supabase connection and R2 configuration (read-only)
+        run: |
+          python - <<'EOF'
+          import os, sys
+          from urllib.parse import urlsplit
+          from sqlalchemy import create_engine, text
+
+          db_url = os.environ.get("DATABASE_URL", "").strip()
+          if not db_url:
+              print("::error::DATABASE_URL secret is not set.")
+              sys.exit(1)
+
+          parsed = urlsplit(db_url)
+          host = (parsed.hostname or "").lower()
+          if not host or host in {"localhost", "127.0.0.1"}:
+              print(f"::error::Refusing non-production database host: {host}")
+              sys.exit(1)
+          if "supabase" not in host:
+              print(f"::error::Expected Supabase production host, got: {host}")
+              sys.exit(1)
+
+          for key in ("R2_BUCKET_NAME", "R2_ENDPOINT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "BACKUP_PASSPHRASE"):
+              if not os.environ.get(key, "").strip():
+                  print(f"::error::Required secret {key} is missing.")
+                  sys.exit(1)
+
+          engine = create_engine(db_url)
+          with engine.connect() as conn:
+              ver = conn.execute(text("SELECT version()")).scalar_one()
+              db_name = conn.execute(text("SELECT current_database()")).scalar_one()
+              schemas = [
+                  r[0]
+                  for r in conn.execute(
+                      text(
+                          "SELECT schema_name FROM information_schema.schemata "
+                          "WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema' "
+                          "ORDER BY schema_name"
+                      )
+                  ).fetchall()
+              ]
+
+          print(f"Validated Supabase host: {host}, database: {db_name}")
+          print(f"Server version: {ver.split(',')[0]}")
+          print(f"Detected non-system schemas: {', '.join(schemas)}")
+          print(f"Target R2 bucket: {os.environ['R2_BUCKET_NAME']} (prefix: db-backups/)")
+          EOF
+
+      - name: Create logical backup of application schema (public)
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/db_backups
+          TS=$(date -u +%Y%m%dT%H%M%SZ)
+          echo "BACKUP_TS=$TS" >> "$GITHUB_ENV"
+          RAW_FILE="tmp/db_backups/prod_supabase_${TS}.dump"
+          echo "RAW_FILE=$RAW_FILE" >> "$GITHUB_ENV"
+
+          # Convert SQLAlchemy driver prefix if present (e.g. postgresql+pg8000:// -> postgresql://)
+          PG_URI=$(python -c 'import os; u = os.environ["DATABASE_URL"]; print(u.replace("postgresql+pg8000://", "postgresql://").replace("postgresql+psycopg2://", "postgresql://"))')
+
+          pg_dump "$PG_URI" \
+            --format=custom \
+            --no-owner \
+            --no-acl \
+            --schema=public \
+            --file="$RAW_FILE"
+
+          RAW_BYTES=$(stat -c%s "$RAW_FILE")
+          if [ "$RAW_BYTES" -le 0 ]; then
+            echo "::error::Backup file is empty."
+            exit 1
+          fi
+          echo "RAW_BYTES=$RAW_BYTES" >> "$GITHUB_ENV"
+          echo "Created logical backup: ${RAW_FILE} (${RAW_BYTES} bytes)"
+
+      - name: Verify backup TOC and test-restore into isolated PostgreSQL container
+        run: |
+          set -euo pipefail
+          pg_restore --list "$RAW_FILE" > tmp/db_backups/toc.txt
+          grep -E "TABLE DATA public (alembic_version|cohorts|sessions|users|enrollments)" tmp/db_backups/toc.txt > /dev/null
+
+          VERIFY_URI="postgresql://postgres:verify_only_local_password@localhost:5432/backup_verify"
+          pg_restore \
+            --dbname="$VERIFY_URI" \
+            --no-owner \
+            --no-acl \
+            --exit-on-error \
+            "$RAW_FILE"
+
+          python - <<'EOF'
+          import json, os
+          from sqlalchemy import create_engine, text
+
+          engine = create_engine("postgresql+pg8000://postgres:verify_only_local_password@localhost:5432/backup_verify")
+          with engine.connect() as conn:
+              alembic_rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+              counts = {}
+              for tbl in ("cohorts", "programs", "phases", "weeks", "sessions", "users", "enrollments", "working_boards", "submissions"):
+                  counts[tbl] = conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar_one()
+
+          summary = {
+              "timestamp_utc": os.environ["BACKUP_TS"],
+              "alembic_revision": alembic_rev,
+              "table_row_counts": counts,
+          }
+          with open("tmp/db_backups/verify_summary.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, indent=2)
+          print("Test-restore verification passed:")
+          print(json.dumps(summary, indent=2))
+          EOF
+
+      - name: Encrypt backup and upload to private R2 (db-backups/)
+        run: |
+          set -euo pipefail
+          ENC_FILE="${RAW_FILE}.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -salt \
+            -in "$RAW_FILE" \
+            -out "$ENC_FILE" \
+            -pass env:BACKUP_PASSPHRASE
+
+          RAW_SHA256=$(sha256sum "$RAW_FILE" | awk '{print $1}')
+          ENC_SHA256=$(sha256sum "$ENC_FILE" | awk '{print $1}')
+          ENC_BYTES=$(stat -c%s "$ENC_FILE")
+          echo "RAW_SHA256=$RAW_SHA256" >> "$GITHUB_ENV"
+          echo "ENC_SHA256=$ENC_SHA256" >> "$GITHUB_ENV"
+          echo "ENC_BYTES=$ENC_BYTES" >> "$GITHUB_ENV"
+          echo "ENC_FILE=$ENC_FILE" >> "$GITHUB_ENV"
+
+          python - <<'EOF'
+          import json, os
+          from app.services.r2_storage import head_object, upload_bytes, upload_file
+
+          ts = os.environ["BACKUP_TS"]
+          enc_file = os.environ["ENC_FILE"]
+          enc_bytes = int(os.environ["ENC_BYTES"])
+          enc_key = f"db-backups/prod_supabase_{ts}.dump.enc"
+          meta_key = f"db-backups/prod_supabase_{ts}.meta.json"
+
+          upload_file(enc_file, enc_key, content_type="application/octet-stream")
+          r2_head = head_object(enc_key)
+          if r2_head is None or int(r2_head.get("content_length") or 0) != enc_bytes:
+              raise RuntimeError(f"R2 integrity check failed for {enc_key}: {r2_head}")
+
+          with open("tmp/db_backups/verify_summary.json", "r", encoding="utf-8") as f:
+              verify_summary = json.load(f)
+
+          metadata = {
+              **verify_summary,
+              "r2_object_key": enc_key,
+              "raw_bytes": int(os.environ["RAW_BYTES"]),
+              "raw_sha256": os.environ["RAW_SHA256"],
+              "encrypted_bytes": enc_bytes,
+              "encrypted_sha256": os.environ["ENC_SHA256"],
+              "r2_etag": r2_head.get("etag"),
+              "encryption": "aes-256-cbc-pbkdf2-600000",
+              "excluded_supabase_schemas": [
+                  "auth", "storage", "realtime", "supabase_functions",
+                  "extensions", "vault", "graphql", "graphql_public",
+                  "pgbouncer", "pgsodium", "pgsodium_masks", "_realtime", "_analytics"
+              ],
+          }
+          upload_bytes(
+              json.dumps(metadata, indent=2).encode("utf-8"),
+              meta_key,
+              content_type="application/json",
+          )
+          print(f"Uploaded and verified encrypted backup in R2: {enc_key} ({enc_bytes} bytes)")
+          print(f"Uploaded backup metadata: {meta_key}")
+          EOF
+
+      - name: Clean up unencrypted backup file from runner
+        if: always()
+        run: |
+          rm -f tmp/db_backups/*.dump tmp/db_backups/*.enc
+
+      - name: Upload sanitized verification summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-verification-${{ github.run_id }}
+          path: tmp/db_backups/verify_summary.json
+          if-no-files-found: ignore
+          retention-days: 30
