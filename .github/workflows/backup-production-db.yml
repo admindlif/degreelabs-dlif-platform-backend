@@ -208,16 +208,32 @@ jobs:
             --exit-on-error \
             "$RAW_FILE"
 
-          python - <<'EOF'
-          import json, os
-          from sqlalchemy import create_engine, text
+          ALEMBIC_REV=$(psql "$VERIFY_URI" -X -v ON_ERROR_STOP=1 -t -A -c "SELECT version_num FROM alembic_version;")
+          COUNTS_RAW=$(psql "$VERIFY_URI" -X -v ON_ERROR_STOP=1 -t -A -c "
+            SELECT 'cohorts', COUNT(*) FROM cohorts
+            UNION ALL SELECT 'programs', COUNT(*) FROM programs
+            UNION ALL SELECT 'phases', COUNT(*) FROM phases
+            UNION ALL SELECT 'weeks', COUNT(*) FROM weeks
+            UNION ALL SELECT 'sessions', COUNT(*) FROM sessions
+            UNION ALL SELECT 'users', COUNT(*) FROM users
+            UNION ALL SELECT 'enrollments', COUNT(*) FROM enrollments
+            UNION ALL SELECT 'working_boards', COUNT(*) FROM working_boards
+            UNION ALL SELECT 'submissions', COUNT(*) FROM submissions;
+          ")
 
-          engine = create_engine("postgresql+pg8000://postgres:verify_only_local_password@localhost:5432/backup_verify")
-          with engine.connect() as conn:
-              alembic_rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-              counts = {}
-              for tbl in ("cohorts", "programs", "phases", "weeks", "sessions", "users", "enrollments", "working_boards", "submissions"):
-                  counts[tbl] = conn.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar_one()
+          python - "$ALEMBIC_REV" "$COUNTS_RAW" <<'EOF'
+          import json, os, sys
+
+          alembic_rev = sys.argv[1].strip()
+          if not alembic_rev:
+              raise RuntimeError("Missing alembic_version row in restored database.")
+
+          counts = {}
+          for line in sys.argv[2].strip().splitlines():
+              if "|" not in line:
+                  continue
+              tbl, cnt = line.split("|", 1)
+              counts[tbl.strip()] = int(cnt.strip())
 
           summary = {
               "timestamp_utc": os.environ["BACKUP_TS"],
