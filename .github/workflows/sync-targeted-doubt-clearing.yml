@@ -40,7 +40,13 @@ jobs:
       R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       SECRET_KEY: ${{ secrets.SECRET_KEY || 'ci-dummy-secret-key-at-least-32-characters-long' }}
+      EMAIL_BACKEND: smtp
+      SMTP_USERNAME: ${{ secrets.SMTP_USERNAME || 'ci-noop@degreelabs.com' }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD || 'ci-noop-unused-smtp-password' }}
       FRONTEND_BASE_URL: ${{ secrets.FRONTEND_BASE_URL || 'https://fellow.degreelabs.com' }}
+      MENTOR_FRONTEND_BASE_URL: ${{ secrets.MENTOR_FRONTEND_BASE_URL || 'https://mentor.degreelabs.com' }}
+      ADMIN_FRONTEND_BASE_URL: ${{ secrets.ADMIN_FRONTEND_BASE_URL || 'https://admin.degreelabs.com' }}
+      CORS_ALLOWED_ORIGINS: ${{ secrets.CORS_ALLOWED_ORIGINS || 'https://fellow.degreelabs.com' }}
       EMAIL_FROM_ADDRESS: ${{ secrets.EMAIL_FROM_ADDRESS || 'notifications@degreelabs.com' }}
       EMAIL_FROM_NAME: ${{ secrets.EMAIL_FROM_NAME || 'DegreeLabs DLIF' }}
 
