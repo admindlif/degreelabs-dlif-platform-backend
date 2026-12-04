@@ -153,15 +153,20 @@ def fetch_tldv_transcript_and_duration(
     if not transcript_payload:
         try:
             tr = client.get_transcript(meeting_id)
-            if tr.has_transcript and tr.segments:
+            segments = getattr(tr, "segments", None)
+            if (
+                getattr(tr, "status", None) == "ready"
+                and isinstance(segments, list)
+                and len(segments) > 0
+            ):
                 transcript_payload = [
                     {
                         "speaker": seg.speaker,
                         "text": seg.text,
-                        "start_time": seg.start_time,
-                        "end_time": seg.end_time,
+                        "start_time": float(seg.start_time),
+                        "end_time": float(seg.end_time),
                     }
-                    for seg in tr.segments
+                    for seg in segments
                 ]
         except Exception as exc:
             logger.warning("Transcript fetch failed for %s: %s", meeting_id, exc)

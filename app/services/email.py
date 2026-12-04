@@ -128,6 +128,8 @@ def send_email(
     html_body: str,
     text_body: str,
 ) -> None:
+    if settings.worker_mode:
+        raise RuntimeError("Email sending is disabled when WORKER_MODE=true.")
 
     backend = _get_backend()
 
