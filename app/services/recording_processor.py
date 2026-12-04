@@ -369,6 +369,32 @@ def _execute_processing(session_id: UUID, db: Session) -> RecordingProcessingRes
                     f"R2 object verification failed for object key: {object_key}"
                 )
 
+            # 9b. Fetch and persist tl;dv transcript if not already cached
+            if not session.transcript_data and session.tldv_meeting_id:
+                try:
+                    tr = client.get_transcript(session.tldv_meeting_id)
+                    segments = getattr(tr, "segments", None)
+                    if (
+                        getattr(tr, "status", None) == "ready"
+                        and isinstance(segments, list)
+                        and len(segments) > 0
+                    ):
+                        session.transcript_data = [
+                            {
+                                "speaker": seg.speaker,
+                                "text": seg.text,
+                                "start_time": float(seg.start_time),
+                                "end_time": float(seg.end_time),
+                            }
+                            for seg in segments
+                        ]
+                except Exception as tr_exc:
+                    logger.warning(
+                        "Transcript fetch during R2 processing failed for session %s: %s",
+                        session.id,
+                        _sanitize_error_message(str(tr_exc)),
+                    )
+
             # 10. After successful upload:
             session.recording_processing_status = RecordingProcessingStatus.READY
             session.recording_r2_key = object_key

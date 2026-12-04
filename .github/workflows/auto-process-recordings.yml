@@ -32,6 +32,8 @@ jobs:
     timeout-minutes: 55   # stays safely within GitHub's 6-hour limit
 
     env:
+      ENVIRONMENT: production
+      WORKER_MODE: "true"
       # Database (Supabase)
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
 

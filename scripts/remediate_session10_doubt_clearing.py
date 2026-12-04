@@ -416,7 +416,7 @@ def main() -> int:
         try:
             client = get_tldv_client()
             if client is not None:
-                for m in client.list_meetings(limit=200):
+                for m in client.list_meetings():
                     meetings_by_id[m.meeting_id] = m
         except Exception as exc:
             logger.warning("Could not fetch tl;dv meetings for audit: %s", exc)

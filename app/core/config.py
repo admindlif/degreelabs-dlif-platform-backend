@@ -9,6 +9,7 @@ from pydantic import EmailStr, Field, model_validator
 class Settings(BaseSettings):
     app_name: str = "DLIF Platform API"
     environment: str = "development"
+    worker_mode: bool = False
 
     # Database
     database_url: str = Field(min_length=1)
@@ -189,7 +190,7 @@ class Settings(BaseSettings):
                 raise ValueError(f"{label} must contain valid HTTP(S) origins.")
 
         is_production = self.is_production
-        if is_production:
+        if is_production and not self.worker_mode:
             if self.email_backend != "smtp":
                 raise ValueError("EMAIL_BACKEND must be 'smtp' in production.")
             if any(

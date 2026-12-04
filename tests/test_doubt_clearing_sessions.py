@@ -905,3 +905,35 @@ def _run_session5_remediation_assertions(db_session: Session, monkeypatch, tmp_p
     assert r2_store[f"recordings/{b1_s5.id}/recording.mp4"]["content_length"] == 111111
     db_session.refresh(b2_s5)
     assert b2_s5.tldv_meeting_id is None
+
+
+def test_worker_mode_settings_and_email_guard(monkeypatch):
+    """Verify WORKER_MODE=true passes production Settings without SMTP and blocks send_email."""
+    from app.core.config import Settings
+    from app.services import email as email_service
+
+    s = Settings(
+        _env_file=None,
+        environment="production",
+        worker_mode=True,
+        database_url="postgresql+psycopg://postgres:dummy@db.example.supabase.co:5432/postgres",
+        secret_key="ci-dummy-secret-key-at-least-32-characters-long",
+        frontend_base_url="https://fellow.degreelabs.com",
+        email_from_address="notifications@degreelabs.com",
+        email_from_name="DegreeLabs DLIF",
+        email_backend="logging",
+    )
+    assert s.is_production is True
+    assert s.worker_mode is True
+
+    monkeypatch.setattr(email_service.settings, "worker_mode", True)
+    try:
+        email_service.send_email(
+            to_address="test@example.com",
+            subject="Test",
+            html_body="<p>Hi</p>",
+            text_body="Hi",
+        )
+        assert False, "Expected RuntimeError when WORKER_MODE=true"
+    except RuntimeError as exc:
+        assert "disabled" in str(exc).lower()
